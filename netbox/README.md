@@ -19,7 +19,7 @@ via versioned snapshots.
 ```bash
 swamp extension pull @tagur/netbox
 swamp vault create local_encryption netbox
-swamp vault put netbox NETBOX_TOKEN=<your-api-token>
+swamp vault put netbox NETBOX_TOKEN
 
 # Create a model for sites
 swamp model create @tagur/netbox sites \

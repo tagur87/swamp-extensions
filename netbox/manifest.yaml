@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@tagur/netbox"
-version: 2026.10.22.1
+version: 2026.11.27.1
 license: MIT
 paths:
   base: manifest
@@ -20,7 +20,7 @@ description: |
   ```bash
   swamp extension pull @tagur/netbox
   swamp vault create local_encryption netbox
-  swamp vault put netbox NETBOX_TOKEN=<your-api-token>
+  swamp vault put netbox NETBOX_TOKEN
   swamp model create @tagur/netbox sites \
     --global-arg url=https://nsot.example.com \
     --global-arg 'token=${{ vault.get("netbox", "NETBOX_TOKEN") }}' \
