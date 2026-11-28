@@ -12,8 +12,8 @@
  *
  * @module
  */
-import { z } from "npm:zod@4.6.5";
-import { extractText, getDocumentProxy } from "npm:unpdf@0.12.1";
+import { z } from "npm:zod@4.6.7";
+import { extractText, getDocumentProxy } from "npm:unpdf@2.2.3";
 
 // =============================================================================
 // Schemas
@@ -209,7 +209,7 @@ async function extractPdf(filePath: string): Promise<ExtractionResult> {
       },
     };
   } finally {
-    doc.destroy();
+    await doc.loadingTask.destroy();
   }
 }
 

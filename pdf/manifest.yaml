@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@tagur/pdf"
-version: 2026.10.22.1
+version: 2026.11.27.2
 license: MIT
 paths:
   base: manifest
