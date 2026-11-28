@@ -8,8 +8,19 @@
  * @module
  */
 import { createModelTestContext } from "jsr:@swamp-club/swamp-testing@0.20260706.24";
-import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@1.0.19";
-import { instanceName, model, quotePowerShell, renderScript } from "./powershell.ts";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertThrows,
+} from "jsr:@std/assert@1.0.19";
+import {
+  instanceName,
+  model,
+  parseResponse,
+  quotePowerShell,
+  renderScript,
+} from "./powershell.ts";
 
 type InvokeCtx = Parameters<typeof model.methods.invoke.execute>[1];
 type InvokeArgs = Parameters<typeof model.methods.invoke.execute>[0];
@@ -116,10 +127,144 @@ Deno.test("renderScript leaves text without placeholders unchanged", () => {
 Deno.test("instanceName slugs host and configuration", () => {
   assertEquals(
     instanceName("server01.example.com", "Ops.Endpoint"),
-    "server01-ops-endpoint",
+    "server01-example-com-ops-endpoint",
   );
   assertEquals(instanceName("HOST01"), "host01-default");
   assert(instanceName("a", "x".repeat(100)).length <= 63);
+});
+
+Deno.test("instanceName keeps the full host so names stay unique", () => {
+  assert(instanceName("server01.a.com") !== instanceName("server01.b.com"));
+  assertEquals(instanceName("10.0.0.1", "Ops"), "10-0-0-1-ops");
+  assert(instanceName("10.0.0.1") !== instanceName("10.0.0.2"));
+});
+
+Deno.test("parseResponse decodes the last base64 token", () => {
+  const response = { ok: true, text: "done" };
+  assertEquals(
+    parseResponse(`WARNING: noise\n${b64(JSON.stringify(response))}\n`),
+    response,
+  );
+});
+
+Deno.test("parseResponse returns null without a decodable response", () => {
+  assertEquals(parseResponse(""), null);
+  assertEquals(parseResponse("   \n"), null);
+  assertEquals(parseResponse("not base64!!"), null);
+  assertEquals(parseResponse(b64("plain text")), null);
+});
+
+Deno.test("global arguments reject unknown keys", () => {
+  assert(!model.globalArguments.safeParse({ usrname: "x" }).success);
+  assert(
+    model.globalArguments.safeParse({ username: "x", password: "y" }).success,
+  );
+});
+
+Deno.test("invoke arguments reject unknown keys", () => {
+  const args = { computerName: "host", script: "Get-Date", variables: {} };
+  assert(model.methods.invoke.arguments.safeParse(args).success);
+  assert(
+    !model.methods.invoke.arguments.safeParse({ ...args, scrpt: "x" }).success,
+  );
+});
+
+Deno.test("invoke times out and kills the executable", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const exe = `${dir}/hang.sh`;
+    await Deno.writeTextFile(exe, "#!/bin/sh\ncat >/dev/null\nexec sleep 30\n");
+    await Deno.chmod(exe, 0o755);
+    const { context, getWrittenResources } = testContext({
+      executable: exe,
+      timeoutSeconds: 1,
+    });
+    await assertRejects(
+      () =>
+        model.methods.invoke.execute({
+          computerName: "host",
+          script: "Get-Date",
+          variables: {},
+        }, context),
+      Error,
+      "timed out after 1s",
+    );
+    assertEquals(getWrittenResources().length, 0);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("invoke reports caller cancellation, not timeout", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const exe = `${dir}/hang.sh`;
+    await Deno.writeTextFile(exe, "#!/bin/sh\ncat >/dev/null\nexec sleep 30\n");
+    await Deno.chmod(exe, 0o755);
+    const { context, getWrittenResources } = testContext({ executable: exe });
+    const ac = new AbortController();
+    context.signal = ac.signal;
+    setTimeout(() => ac.abort(), 200);
+    await assertRejects(
+      () =>
+        model.methods.invoke.execute({
+          computerName: "host",
+          script: "Get-Date",
+          variables: {},
+        }, context),
+      Error,
+      "Invoke-Command cancelled",
+    );
+    assertEquals(getWrittenResources().length, 0);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+const runCheck = (globalArgs: Record<string, unknown>) =>
+  (model.checks["executable-ready"].execute as unknown as (
+    c: { globalArgs: unknown },
+  ) => Promise<{ pass: boolean; errors?: string[] }>)({
+    globalArgs: {
+      executable: "pwsh",
+      authentication: "Default",
+      useSSL: false,
+      timeoutSeconds: 30,
+      ...globalArgs,
+    },
+  });
+
+Deno.test("executable-ready passes when the executable runs", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const exe = await fakeExecutable(dir, { ok: true });
+    assertEquals(await runCheck({ executable: exe }), { pass: true });
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("executable-ready fails for a missing executable", async () => {
+  const result = await runCheck({ executable: "/nonexistent/pwsh" });
+  assertEquals(result.pass, false);
+  assert(result.errors?.[0].includes("Could not run /nonexistent/pwsh"));
+});
+
+Deno.test("executable-ready fails for an unpaired username", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const exe = await fakeExecutable(dir, { ok: true });
+    const result = await runCheck({
+      executable: exe,
+      username: "EXAMPLE\\svc",
+    });
+    assertEquals(result.pass, false);
+    assertEquals(result.errors, [
+      "Set both username and password, or neither",
+    ]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });
 
 Deno.test("invoke sends the request over stdin and stores the result", async () => {
@@ -155,11 +300,14 @@ Deno.test("invoke sends the request over stdin and stores the result", async () 
 
     const argv = await Deno.readTextFile(`${dir}/argv.txt`);
     assert(argv.includes("-EncodedCommand"));
-    assert(!argv.includes("s3cret"), "password must not be on the command line");
+    assert(
+      !argv.includes("s3cret"),
+      "password must not be on the command line",
+    );
 
     const written = getWrittenResources();
     assertEquals(written.length, 1);
-    assertEquals(written[0].name, "server01-ops-endpoint");
+    assertEquals(written[0].name, "server01-example-com-ops-endpoint");
     const data = written[0].data as Record<string, unknown>;
     assertEquals(data.text, "added");
     assertEquals(data.objects, [{ Status: "Added" }]);
@@ -213,7 +361,10 @@ Deno.test("invoke reports a missing response with stderr", async () => {
   const dir = await Deno.makeTempDir();
   try {
     const exe = `${dir}/broken.sh`;
-    await Deno.writeTextFile(exe, "#!/bin/sh\ncat >/dev/null\necho boom >&2\nexit 3\n");
+    await Deno.writeTextFile(
+      exe,
+      "#!/bin/sh\ncat >/dev/null\necho boom >&2\nexit 3\n",
+    );
     await Deno.chmod(exe, 0o755);
     const { context } = testContext({ executable: exe });
     await assertRejects(

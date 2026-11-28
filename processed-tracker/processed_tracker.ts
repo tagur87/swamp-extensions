@@ -14,7 +14,7 @@
  *
  *   - check : given candidate ids, return {newIds, knownIds} without mutating.
  *   - mark  : add ids to the ledger (idempotent; re-marking is a no-op).
- *   - list  : read the current ledger (count + ids).
+ *   - list  : log the ledger size without writing. Read ids from `ledger` data.
  *   - forget: remove ids from the ledger (to force reprocessing).
  *
  * @module
@@ -65,28 +65,27 @@ interface MethodContext {
   ) => Promise<Record<string, unknown> | null>;
 }
 
-/** Deterministic resource name for a scope's ledger. */
+// Same mapping for every per-scope instance name so ledger and check agree.
+function sanitize(scope: string): string {
+  return scope.replace(/[^A-Za-z0-9_.-]+/g, "-");
+}
+
 function ledgerName(scope: string): string {
-  return `ledger-${scope.replace(/[^A-Za-z0-9_.-]+/g, "-")}`;
+  return `ledger-${sanitize(scope)}`;
 }
 
 /**
- * Read the current set of processed ids for the scope from this behaviour's own
- * prior `ledger` data (by instance name), falling back to empty on first run.
+ * Read the current set of processed ids for the scope. Read errors must
+ * propagate: an empty fallback would let the next write clobber the ledger.
  */
 async function readLedger(
   context: MethodContext,
   scope: string,
 ): Promise<Set<string>> {
-  const name = ledgerName(scope);
-  let stored: Record<string, unknown> | null = null;
-  try {
-    if (context.readResource) {
-      stored = await context.readResource(name);
-    }
-  } catch {
-    stored = null;
+  if (!context.readResource) {
+    throw new Error(`readResource unavailable; cannot load ledger "${scope}"`);
   }
+  const stored = await context.readResource(ledgerName(scope));
   const raw = stored?.["ids"];
   const ids = Array.isArray(raw) ? raw as unknown[] : [];
   return new Set(ids.filter((x): x is string => typeof x === "string"));
@@ -141,25 +140,29 @@ export const model = {
         const known = await readLedger(context, scope);
         const newIds: string[] = [];
         const knownIds: string[] = [];
-        for (const id of args.ids) {
+        for (const id of new Set(args.ids)) {
           (known.has(id) ? knownIds : newIds).push(id);
         }
         context.logger.info(
           "Checked {total}: {newN} new, {knownN} already processed",
           {
-            total: args.ids.length,
+            total: newIds.length + knownIds.length,
             newN: newIds.length,
             knownN: knownIds.length,
           },
         );
-        const handle = await context.writeResource("check", `check-${scope}`, {
-          scope,
-          newIds,
-          knownIds,
-          newCount: newIds.length,
-          knownCount: knownIds.length,
-          checkedAt: new Date().toISOString(),
-        });
+        const handle = await context.writeResource(
+          "check",
+          `check-${sanitize(scope)}`,
+          {
+            scope,
+            newIds,
+            knownIds,
+            newCount: newIds.length,
+            knownCount: knownIds.length,
+            checkedAt: new Date().toISOString(),
+          },
+        );
         return { dataHandles: [handle] };
       },
     },
@@ -192,13 +195,13 @@ export const model = {
 
     "list": {
       description:
-        "Read the current ledger: the count and set of processed ids.",
+        "Log the number of processed ids. Read-only: writes nothing; read ids " +
+        "from the `ledger` data.",
       arguments: z.object({}),
       execute: async (_args: Record<string, never>, context: MethodContext) => {
-        const scope = context.globalArgs.scope;
-        const set = await readLedger(context, scope);
-        const handle = await writeLedger(context, scope, set);
-        return { dataHandles: [handle] };
+        const set = await readLedger(context, context.globalArgs.scope);
+        context.logger.info("Ledger holds {total} id(s)", { total: set.size });
+        return { dataHandles: [] };
       },
     },
 

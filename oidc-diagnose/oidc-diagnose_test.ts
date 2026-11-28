@@ -7,11 +7,85 @@ import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
 import {
   base64UrlDecode,
   discoveryUrl,
+  model,
   normalizeOverageEndpoint,
   validateClaims,
   validateDiscovery,
   validateToken,
 } from "./oidc-diagnose.ts";
+
+type Ctx = Parameters<typeof model.methods.jwks.execute>[1];
+type Write = { spec: string; data: Record<string, unknown> };
+
+function fakeContext(
+  opts: {
+    caCert?: string;
+    reads?: Record<string, Record<string, unknown> | Error | null>;
+  } = {},
+) {
+  const writes: Write[] = [];
+  const warnings: string[] = [];
+  const reads = opts.reads ?? {};
+  const context = {
+    globalArgs: {
+      issuer: "https://idp.example.com",
+      timeoutMs: 5000,
+      clockSkewSeconds: 120,
+      caCert: opts.caCert,
+    },
+    signal: new AbortController().signal,
+    logger: { info: () => {}, warning: (msg: string) => warnings.push(msg) },
+    readResource: (name: string) => {
+      const v = reads[name];
+      if (v instanceof Error) return Promise.reject(v);
+      return Promise.resolve(v ?? null);
+    },
+    writeResource: (
+      spec: string,
+      name: string,
+      data: Record<string, unknown>,
+    ) => {
+      writes.push({ spec, data });
+      return Promise.resolve({ name });
+    },
+  };
+  return { context: context as unknown as Ctx, writes, warnings };
+}
+
+function firstCode(w: Write): string {
+  return (w.data.findings as Array<{ code: string }>)[0].code;
+}
+
+function stubFetch(handler: (url: string) => Response | Promise<Response>) {
+  const original = globalThis.fetch;
+  globalThis.fetch =
+    ((input: string | URL | Request) =>
+      Promise.resolve(handler(String(input)))) as typeof fetch;
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+function spyHttpClient() {
+  const original = Deno.createHttpClient;
+  let closes = 0;
+  const define = (value: unknown) =>
+    Object.defineProperty(Deno, "createHttpClient", {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  define(() => ({ close: () => closes++ }));
+  return {
+    closed: () => closes,
+    restore: () => define(original),
+  };
+}
+
+function b64url(obj: unknown): string {
+  return btoa(JSON.stringify(obj)).replace(/\+/g, "-").replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
 
 function codes(findings: Array<{ code: string }>): string[] {
   return findings.map((f) => f.code).sort();
@@ -70,7 +144,11 @@ Deno.test("validateDiscovery flags issuer mismatch as error", () => {
     userinfo_endpoint: "https://x/userinfo",
     code_challenge_methods_supported: ["S256"],
   });
-  assert(findings.some((f) => f.code === "issuer-mismatch" && f.severity === "error"));
+  assert(
+    findings.some((f) =>
+      f.code === "issuer-mismatch" && f.severity === "error"
+    ),
+  );
 });
 
 Deno.test("validateDiscovery tolerates trailing-slash issuer difference", () => {
@@ -89,7 +167,9 @@ Deno.test("validateDiscovery flags missing required endpoints", () => {
   const findings = validateDiscovery("https://idp.example.com", {
     issuer: "https://idp.example.com",
   });
-  const endpointFindings = findings.filter((f) => f.code === "endpoint-missing");
+  const endpointFindings = findings.filter((f) =>
+    f.code === "endpoint-missing"
+  );
   assertEquals(endpointFindings.length, 3); // authorization, token, jwks
   assert(endpointFindings.every((f) => f.severity === "error"));
 });
@@ -102,7 +182,11 @@ Deno.test("validateDiscovery warns on absent PKCE and plain-only PKCE", () => {
     jwks_uri: "https://x/j",
     userinfo_endpoint: "https://x/u",
   });
-  assert(noPkce.some((f) => f.code === "pkce-unadvertised" && f.severity === "warning"));
+  assert(
+    noPkce.some((f) =>
+      f.code === "pkce-unadvertised" && f.severity === "warning"
+    ),
+  );
 
   const plainOnly = validateDiscovery("https://idp.example.com", {
     issuer: "https://idp.example.com",
@@ -155,9 +239,16 @@ Deno.test("validateToken flags expired token", () => {
   const findings = validateToken(
     { alg: "RS256", kid: "key-1" },
     { iss: "https://idp.example.com", exp: now - 3600 },
-    { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now, jwksKids: ["key-1"] },
+    {
+      issuer: "https://idp.example.com",
+      skewSeconds: 120,
+      nowSeconds: now,
+      jwksKids: ["key-1"],
+    },
   );
-  assert(findings.some((f) => f.code === "token-expired" && f.severity === "error"));
+  assert(
+    findings.some((f) => f.code === "token-expired" && f.severity === "error"),
+  );
 });
 
 Deno.test("validateToken honours clock skew on exp boundary", () => {
@@ -165,7 +256,12 @@ Deno.test("validateToken honours clock skew on exp boundary", () => {
   const findings = validateToken(
     { alg: "RS256", kid: "key-1" },
     { iss: "https://idp.example.com", exp: now - 60 },
-    { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now, jwksKids: ["key-1"] },
+    {
+      issuer: "https://idp.example.com",
+      skewSeconds: 120,
+      nowSeconds: now,
+      jwksKids: ["key-1"],
+    },
   );
   assert(!findings.some((f) => f.code === "token-expired"));
 });
@@ -174,9 +270,16 @@ Deno.test("validateToken flags unknown kid against JWKS", () => {
   const findings = validateToken(
     { alg: "RS256", kid: "rotated-out" },
     { iss: "https://idp.example.com", exp: now + 3600 },
-    { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now, jwksKids: ["key-1", "key-2"] },
+    {
+      issuer: "https://idp.example.com",
+      skewSeconds: 120,
+      nowSeconds: now,
+      jwksKids: ["key-1", "key-2"],
+    },
   );
-  assert(findings.some((f) => f.code === "kid-unknown" && f.severity === "error"));
+  assert(
+    findings.some((f) => f.code === "kid-unknown" && f.severity === "error"),
+  );
 });
 
 Deno.test("validateToken flags alg none", () => {
@@ -194,30 +297,51 @@ Deno.test("validateToken flags issuer mismatch", () => {
     { iss: "https://evil.example.com", exp: now + 3600 },
     { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now },
   );
-  assert(findings.some((f) => f.code === "iss-mismatch" && f.severity === "error"));
+  assert(
+    findings.some((f) => f.code === "iss-mismatch" && f.severity === "error"),
+  );
 });
 
 Deno.test("validateToken flags audience mismatch and missing audience", () => {
   const mismatch = validateToken(
     { alg: "RS256" },
     { iss: "https://idp.example.com", aud: ["other-client"], exp: now + 3600 },
-    { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now, expectedAudience: "my-client" },
+    {
+      issuer: "https://idp.example.com",
+      skewSeconds: 120,
+      nowSeconds: now,
+      expectedAudience: "my-client",
+    },
   );
-  assert(mismatch.some((f) => f.code === "aud-mismatch" && f.severity === "error"));
+  assert(
+    mismatch.some((f) => f.code === "aud-mismatch" && f.severity === "error"),
+  );
 
   const missing = validateToken(
     { alg: "RS256" },
     { iss: "https://idp.example.com", exp: now + 3600 },
-    { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now, expectedAudience: "my-client" },
+    {
+      issuer: "https://idp.example.com",
+      skewSeconds: 120,
+      nowSeconds: now,
+      expectedAudience: "my-client",
+    },
   );
-  assert(missing.some((f) => f.code === "aud-missing" && f.severity === "error"));
+  assert(
+    missing.some((f) => f.code === "aud-missing" && f.severity === "error"),
+  );
 });
 
 Deno.test("validateToken accepts string aud matching expected", () => {
   const findings = validateToken(
     { alg: "RS256" },
     { iss: "https://idp.example.com", aud: "my-client", exp: now + 3600 },
-    { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now, expectedAudience: "my-client" },
+    {
+      issuer: "https://idp.example.com",
+      skewSeconds: 120,
+      nowSeconds: now,
+      expectedAudience: "my-client",
+    },
   );
   assert(!findings.some((f) => f.code.startsWith("aud-")));
 });
@@ -225,11 +349,20 @@ Deno.test("validateToken accepts string aud matching expected", () => {
 Deno.test("validateToken flags not-yet-valid nbf and future iat", () => {
   const findings = validateToken(
     { alg: "RS256" },
-    { iss: "https://idp.example.com", exp: now + 7200, nbf: now + 3600, iat: now + 3600 },
+    {
+      iss: "https://idp.example.com",
+      exp: now + 7200,
+      nbf: now + 3600,
+      iat: now + 3600,
+    },
     { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now },
   );
   assertEquals(
-    codes(findings.filter((f) => ["token-not-yet-valid", "iat-future"].includes(f.code))),
+    codes(
+      findings.filter((f) =>
+        ["token-not-yet-valid", "iat-future"].includes(f.code)
+      ),
+    ),
     ["iat-future", "token-not-yet-valid"],
   );
 });
@@ -240,8 +373,12 @@ Deno.test("validateToken warns on missing exp and missing iss", () => {
     {},
     { issuer: "https://idp.example.com", skewSeconds: 120, nowSeconds: now },
   );
-  assert(findings.some((f) => f.code === "exp-missing" && f.severity === "warning"));
-  assert(findings.some((f) => f.code === "iss-missing" && f.severity === "warning"));
+  assert(
+    findings.some((f) => f.code === "exp-missing" && f.severity === "warning"),
+  );
+  assert(
+    findings.some((f) => f.code === "iss-missing" && f.severity === "warning"),
+  );
 });
 
 // --- validateClaims ---------------------------------------------------------
@@ -292,8 +429,7 @@ Deno.test("validateClaims reports Entra overage as info by default and satisfies
       _claim_names: { groups: "src1" },
       _claim_sources: {
         src1: {
-          endpoint:
-            "https://graph.microsoft.com/v1.0/users/x/getMemberObjects",
+          endpoint: "https://graph.microsoft.com/v1.0/users/x/getMemberObjects",
         },
       },
     },
@@ -311,7 +447,9 @@ Deno.test("validateClaims escalates overage to error when requireInlineGroups se
     {
       _claim_names: { groups: "src1" },
       _claim_sources: {
-        src1: { endpoint: "https://graph.microsoft.com/v1.0/x/getMemberObjects" },
+        src1: {
+          endpoint: "https://graph.microsoft.com/v1.0/x/getMemberObjects",
+        },
       },
     },
     { requiredClaims: ["groups"], requireInlineGroups: true },
@@ -393,4 +531,122 @@ Deno.test("normalizeOverageEndpoint leaves unparseable legacy URLs alone", () =>
   const { url, rewritten } = normalizeOverageEndpoint(weird);
   assertEquals(rewritten, false);
   assertEquals(url, weird);
+});
+
+Deno.test("discover writes a discovery-error record and warns when fetch fails", async () => {
+  const restore = stubFetch(() => {
+    throw new TypeError("network down");
+  });
+  try {
+    const { context, writes, warnings } = fakeContext();
+    const res = await model.methods.discover.execute({}, context);
+    assertEquals(res.dataHandles.length, 1);
+    assertEquals(writes.length, 1);
+    assertEquals(writes[0].spec, "discovery");
+    assertEquals(firstCode(writes[0]), "discovery-error");
+    assertEquals(warnings.length, 1);
+  } finally {
+    restore();
+  }
+});
+
+Deno.test("discover reports wrong-typed optional fields instead of trusting them", async () => {
+  const doc = {
+    issuer: "https://idp.example.com",
+    authorization_endpoint: "https://idp.example.com/auth",
+    token_endpoint: "https://idp.example.com/token",
+    jwks_uri: "https://idp.example.com/jwks",
+    userinfo_endpoint: 42,
+    scopes_supported: "openid",
+  };
+  const restore = stubFetch(() => Response.json(doc));
+  try {
+    const { context, writes } = fakeContext();
+    await model.methods.discover.execute({}, context);
+    assertEquals(writes.length, 1);
+    assertEquals(writes[0].spec, "discovery");
+    const codes = (writes[0].data.findings as Array<{ code: string }>).map(
+      (f) => f.code,
+    );
+    assert(codes.includes("discovery-field-type"));
+    assert(!codes.includes("discovery-error"));
+    assertEquals(writes[0].data.scopesSupported, undefined);
+    assertEquals(writes[0].data.jwksUri, doc.jwks_uri);
+  } finally {
+    restore();
+  }
+});
+
+Deno.test("discover closes the HttpClient when caCert is set", async () => {
+  const spy = spyHttpClient();
+  const restore = stubFetch(() =>
+    Response.json({
+      issuer: "https://idp.example.com",
+      authorization_endpoint: "https://idp.example.com/auth",
+      token_endpoint: "https://idp.example.com/token",
+      jwks_uri: "https://idp.example.com/jwks",
+    })
+  );
+  try {
+    const { context, writes } = fakeContext({ caCert: "PEM" });
+    await model.methods.discover.execute({}, context);
+    assertEquals(writes[0].spec, "discovery");
+    assertEquals(spy.closed(), 1);
+  } finally {
+    restore();
+    spy.restore();
+  }
+});
+
+Deno.test("jwks closes the HttpClient on the early no-jwks-uri return", async () => {
+  const spy = spyHttpClient();
+  try {
+    const { context, writes } = fakeContext({ caCert: "PEM" });
+    await model.methods.jwks.execute({}, context);
+    assertEquals(firstCode(writes[0]), "jwks-uri-unknown");
+    assertEquals(spy.closed(), 1);
+  } finally {
+    spy.restore();
+  }
+});
+
+Deno.test("exchange-code closes the HttpClient on the early no-token-endpoint return", async () => {
+  const spy = spyHttpClient();
+  try {
+    const { context, writes } = fakeContext({ caCert: "PEM" });
+    await model.methods["exchange-code"].execute({
+      code: "c",
+      clientId: "id",
+      clientSecret: "s",
+      redirectUri: "https://app.example.com/cb",
+    }, context);
+    assertEquals(writes[0].spec, "token");
+    assertEquals(firstCode(writes[0]), "token-endpoint-unknown");
+    assertEquals(spy.closed(), 1);
+  } finally {
+    spy.restore();
+  }
+});
+
+Deno.test("jwks writes a jwks-error record when readResource throws", async () => {
+  const { context, writes } = fakeContext({
+    reads: { discovery: new Error("store unavailable") },
+  });
+  await model.methods.jwks.execute({}, context);
+  assertEquals(writes.length, 1);
+  assertEquals(writes[0].spec, "jwks");
+  assertEquals(firstCode(writes[0]), "jwks-error");
+});
+
+Deno.test("decode-token writes a token-error record when readResource throws", async () => {
+  const token = `${b64url({ alg: "RS256", kid: "k1" })}.${
+    b64url({ iss: "https://idp.example.com", exp: 4102444800 })
+  }.sig`;
+  const { context, writes } = fakeContext({
+    reads: { jwks: new Error("store unavailable") },
+  });
+  await model.methods["decode-token"].execute({ token }, context);
+  assertEquals(writes.length, 1);
+  assertEquals(writes[0].spec, "token");
+  assertEquals(firstCode(writes[0]), "token-error");
 });

@@ -143,24 +143,61 @@ function textToMarkdown(raw: string): string {
     .trim();
 }
 
-/** Parse a PDF date string (D:YYYYMMDDHHmmSS or ISO) into a readable string. */
-function parsePdfDate(raw: unknown): string {
+/**
+ * Parse a PDF date (D:YYYYMMDDHHmmSSOHH'mm', ISO, or Date) into a UTC ISO string.
+ *
+ * Time fields are optional per the PDF spec. Missing offset means UTC.
+ */
+export function parsePdfDate(raw: unknown): string {
   if (!raw) return "";
-  const s = String(raw);
-  const m = s.match(/^D:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);
-  if (m) {
-    return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
-  }
   if (raw instanceof Date) return raw.toISOString();
-  return s;
+  const s = String(raw);
+  const m = s.match(
+    /^D:(\d{4})(\d{2})(\d{2})(\d{2})?(\d{2})?(\d{2})?(?:([+-])(\d{2})?'?(\d{2})?'?|Z)?/,
+  );
+  if (!m) return s;
+  const [, y, mo, d, h = "0", mi = "0", sec = "0", sign, oh = "0", om = "0"] =
+    m;
+  const offsetMin = sign
+    ? (sign === "-" ? -1 : 1) * (Number(oh) * 60 + Number(om))
+    : 0;
+  return new Date(
+    Date.UTC(+y, +mo - 1, +d, +h, +mi, +sec) - offsetMin * 60_000,
+  ).toISOString();
 }
 
-/** Sanitize a file name into a safe swamp data-instance name. */
-function instanceName(name: string): string {
-  return name
+/** Regex engine error message for an invalid pattern, or undefined when valid. */
+function regexError(pattern: string): string | undefined {
+  try {
+    new RegExp(pattern);
+    return undefined;
+  } catch (err) {
+    return (err as Error).message;
+  }
+}
+
+/**
+ * Build a swamp data-instance name from a PDF path: sanitized base name plus
+ * a short SHA-256 of the full path.
+ *
+ * The hash keeps names deterministic regardless of batch order and unique
+ * across directories with the same file name. It also covers names that
+ * sanitize to nothing (e.g. non-ASCII).
+ */
+export async function instanceName(filePath: string): Promise<string> {
+  const slug = (filePath.split("/").pop() ?? filePath)
     .replace(/\.pdf$/i, "")
     .replace(/[^a-zA-Z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "") || "document";
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(filePath)),
+  );
+  const hash = Array.from(
+    digest.subarray(0, 5),
+    (b) => b.toString(16).padStart(2, "0"),
+  )
+    .join("");
+  return `${slug}-${hash}`;
 }
 
 // =============================================================================
@@ -261,7 +298,7 @@ export const model = {
       description:
         "Extract text content from a single local PDF file as structured markdown",
       arguments: z.object({
-        filePath: z.string().describe(
+        filePath: z.string().min(1).describe(
           "Absolute path to the PDF file to extract",
         ),
       }),
@@ -275,12 +312,12 @@ export const model = {
         }
 
         const result = await extractPdf(args.filePath);
-        const dataName = instanceName(result.fileName);
 
-        const handle = await context.writeResource("document", dataName, {
-          ...result,
-          extractedAt: new Date().toISOString(),
-        });
+        const handle = await context.writeResource(
+          "document",
+          await instanceName(args.filePath),
+          { ...result, extractedAt: new Date().toISOString() },
+        );
 
         context.logger?.info("Extracted {pages} page(s) from {file}", {
           pages: result.metadata.pageCount,
@@ -298,13 +335,15 @@ export const model = {
         dirPath: z.string().optional().describe(
           "Absolute path to a directory containing PDF files",
         ),
-        filePaths: z.array(z.string()).optional().describe(
+        filePaths: z.array(z.string().min(1)).optional().describe(
           "Explicit list of absolute paths to PDF files",
         ),
         recursive: z.boolean().default(false).describe(
           "Recurse into subdirectories (only applies to dirPath)",
         ),
-        pattern: z.string().optional().describe(
+        pattern: z.string().refine((p) => regexError(p) === undefined, {
+          message: "Invalid regular expression",
+        }).optional().describe(
           "Optional regex to filter file names (applied to base name, not full path; only applies to dirPath)",
         ),
       }),
@@ -323,7 +362,22 @@ export const model = {
           );
         }
 
-        let pdfPaths: string[] = [];
+        const patternError = args.pattern && regexError(args.pattern);
+        if (patternError) {
+          throw new Error(`Invalid pattern /${args.pattern}/: ${patternError}`);
+        }
+
+        const pdfPaths: string[] = [];
+        const failures: Array<{ file: string; error: string }> = [];
+        const fail = (fp: string, err: unknown) => {
+          const file = fp.split("/").pop() ?? fp;
+          const error = err instanceof Error ? err.message : String(err);
+          failures.push({ file, error });
+          context.logger?.info("Failed to extract {file}: {error}", {
+            file,
+            error,
+          });
+        };
 
         if (args.dirPath) {
           const stat = await Deno.stat(args.dirPath);
@@ -338,24 +392,20 @@ export const model = {
           pdfPaths.push(...dirPdfs);
         }
 
-        if (args.filePaths) {
-          for (const fp of args.filePaths) {
-            const stat = await Deno.stat(fp);
-            if (!stat.isFile) {
+        for (const fp of args.filePaths ?? []) {
+          try {
+            if (!(await Deno.stat(fp)).isFile) {
               throw new Error(`Not a file: ${fp}`);
             }
             pdfPaths.push(fp);
+          } catch (err) {
+            fail(fp, err);
           }
         }
 
-        const seen = new Set<string>();
-        pdfPaths = pdfPaths.filter((p) => {
-          if (seen.has(p)) return false;
-          seen.add(p);
-          return true;
-        });
+        const unique = [...new Set(pdfPaths)];
 
-        if (pdfPaths.length === 0) {
+        if (unique.length === 0 && failures.length === 0) {
           throw new Error(
             `No PDF files found${args.dirPath ? ` in ${args.dirPath}` : ""}${
               args.pattern ? ` matching /${args.pattern}/` : ""
@@ -364,40 +414,24 @@ export const model = {
         }
 
         context.logger?.info("Processing {count} PDF(s)", {
-          count: pdfPaths.length,
+          count: unique.length,
         });
 
         const handles: Array<{ name: string }> = [];
-        const failures: Array<{ file: string; error: string }> = [];
-        const usedNames = new Set<string>();
         let totalPages = 0;
 
-        for (const pdfPath of pdfPaths) {
+        for (const pdfPath of unique) {
           try {
             const result = await extractPdf(pdfPath);
-
-            let dataName = instanceName(result.fileName);
-            if (usedNames.has(dataName)) {
-              let suffix = 2;
-              while (usedNames.has(`${dataName}-${suffix}`)) suffix++;
-              dataName = `${dataName}-${suffix}`;
-            }
-            usedNames.add(dataName);
-
-            const handle = await context.writeResource("document", dataName, {
-              ...result,
-              extractedAt: new Date().toISOString(),
-            });
+            const handle = await context.writeResource(
+              "document",
+              await instanceName(pdfPath),
+              { ...result, extractedAt: new Date().toISOString() },
+            );
             handles.push(handle);
             totalPages += result.metadata.pageCount;
           } catch (err) {
-            const fileName = pdfPath.split("/").pop() ?? pdfPath;
-            const msg = err instanceof Error ? err.message : String(err);
-            failures.push({ file: fileName, error: msg });
-            context.logger?.info("Failed to extract {file}: {error}", {
-              file: fileName,
-              error: msg,
-            });
+            fail(pdfPath, err);
           }
         }
 

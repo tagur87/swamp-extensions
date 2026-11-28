@@ -52,15 +52,16 @@ contention from separate calls.
 
 **Arguments:**
 
-| Name        | Type     | Required | Description                                                        |
-| ----------- | -------- | -------- | ------------------------------------------------------------------ |
-| `dirPath`   | string   | no*      | Absolute path to a directory containing PDF files                  |
-| `filePaths` | string[] | no*      | Explicit list of absolute paths to PDF files                       |
-| `recursive` | boolean  | no       | Recurse into subdirectories (default: false; only applies to dirPath) |
+| Name        | Type     | Required | Description                                                                     |
+| ----------- | -------- | -------- | ------------------------------------------------------------------------------- |
+| `dirPath`   | string   | no*      | Absolute path to a directory containing PDF files                               |
+| `filePaths` | string[] | no*      | Explicit list of absolute paths to PDF files                                    |
+| `recursive` | boolean  | no       | Recurse into subdirectories (default: false; only applies to dirPath)           |
 | `pattern`   | string   | no       | Regex to filter file names (applied to base name only; only applies to dirPath) |
 
 *At least one of `dirPath` or `filePaths` is required. Both can be provided —
-results are deduplicated.
+results are deduplicated. Missing or unreadable files are logged as failures and
+the batch continues. An invalid `pattern` is rejected before any file is read.
 
 **Examples:**
 
@@ -96,11 +97,24 @@ Both methods produce `document` resources with these fields:
 - `metadata.modificationDate` — modification date
 - `extractedAt` — extraction timestamp
 
+### Instance names
+
+Each `document` instance is named `<base>-<hash>`. `<base>` is the file name
+without `.pdf`, with non-alphanumeric characters replaced by `-` (`document` if
+nothing remains, e.g. non-ASCII names). `<hash>` is the first 10 hex characters
+of the SHA-256 of the full file path. The same file gets the same name from
+`extract` and `extract_batch`.
+
+**Breaking change:** names previously were the bare base name (e.g. `report`).
+They now carry the path hash (e.g. `report-1a2b3c4d5e`). Moving or renaming a
+file yields a new instance. Re-run extraction and clean up old instances.
+
 ## Markdown Heuristics
 
 The model applies best-effort structural detection:
 
-- **Headings** — short standalone lines (not ending in punctuation) become `## ` headings
+- **Headings** — short standalone lines (not ending in punctuation) become `##`
+  headings
 - **Tables** — pipe-delimited rows are preserved as markdown tables
 - **Lists** — bullet (`-`, `*`, `+`) and numbered (`1.`, `2)`) patterns are kept
 - **Paragraphs** — remaining text is grouped into paragraphs

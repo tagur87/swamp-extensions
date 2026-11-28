@@ -579,3 +579,113 @@ Deno.test("errors and logs never carry the API key", async () => {
   const serialized = JSON.stringify(getLogs());
   assert(!serialized.includes("key-corp"), "API key leaked into logs");
 });
+
+Deno.test("a failing license fallback is logged and the run continues", async () => {
+  const { context, getWrittenResources, getLogsByLevel } = testContext();
+
+  await withMockedFetch((req: Request) => {
+    const path = new URL(req.url).pathname;
+    if (path.endsWith("/licenses/overview")) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    if (path.includes("/222/")) {
+      return new Response("does not support per-device licensing", {
+        status: 400,
+      });
+    }
+    return json([{ id: "lic-1", licenseType: "MR ENT" }]);
+  }, async () => {
+    await model.methods.sync_licenses.execute({}, context);
+  });
+
+  const licenses = getWrittenResources().filter((r) =>
+    r.specName === "license"
+  );
+  assertEquals(licenses.length, 1);
+  assertEquals(
+    getWrittenResources().filter((r) => r.specName === "snapshot").length,
+    2,
+  );
+  assert(
+    getLogsByLevel("warning").some((l) =>
+      l.message.includes("fallback failed")
+    ),
+    "expected a fallback-failure warning",
+  );
+});
+
+Deno.test("cancelling mid-run stops before the next org and writes no snapshots", async () => {
+  const { context, getWrittenResources } = testContext();
+  const controller = new AbortController();
+  const reason = new Error("cancelled by operator");
+  (context as { signal?: AbortSignal }).signal = controller.signal;
+
+  await withMockedFetch((req: Request) => {
+    if (new URL(req.url).pathname.includes("/111/")) controller.abort(reason);
+    return json([{ serial: "Q2-111" }]);
+  }, async () => {
+    const err = await assertRejects(() =>
+      model.methods.sync_devices.execute({}, context)
+    );
+    assert(err === reason, "expected the abort reason to be thrown");
+  });
+
+  assertEquals(
+    getWrittenResources().filter((r) => r.specName === "snapshot").length,
+    0,
+  );
+  assertEquals(
+    getWrittenResources().filter((r) =>
+      r.specName === "device" && r.data.profile === "lab"
+    ).length,
+    0,
+  );
+});
+
+Deno.test("each request is bounded by a 30 second timeout", async () => {
+  const { context } = testContext(corpOnly());
+  const realTimeout = AbortSignal.timeout;
+  const requested: number[] = [];
+  (AbortSignal as { timeout: (ms: number) => AbortSignal }).timeout = (
+    ms: number,
+  ) => {
+    requested.push(ms);
+    return realTimeout.call(AbortSignal, 10);
+  };
+
+  try {
+    await withMockedFetch(
+      (req: Request) =>
+        new Promise<Response>((_, reject) => {
+          req.signal.addEventListener("abort", () => reject(req.signal.reason));
+        }),
+      async () => {
+        const err = await assertRejects(() =>
+          model.methods.sync_devices.execute({}, context)
+        );
+        assert(
+          (err as Error).message.includes("produced no data"),
+          `unexpected message: ${(err as Error).message}`,
+        );
+      },
+    );
+  } finally {
+    (AbortSignal as { timeout: typeof realTimeout }).timeout = realTimeout;
+  }
+
+  assertEquals(requested, [30000]);
+});
+
+Deno.test("unknown keys in a profile are rejected rather than dropped", () => {
+  const profiles = (organisationId?: string) => ({
+    profiles: {
+      corp: { apiKey: "key-corp", ...(organisationId && { organisationId }) },
+    },
+  });
+
+  assertEquals(model.globalArguments.safeParse(profiles()).success, true);
+  assertEquals(
+    model.globalArguments.safeParse(profiles("111")).success,
+    false,
+  );
+});

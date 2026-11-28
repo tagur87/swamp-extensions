@@ -1,8 +1,9 @@
 # @tagur/oidc-diagnose
 
-IdP-agnostic OpenID Connect diagnostics for [swamp](https://github.com/swamp-club/swamp).
-Read-only troubleshooting of broken login flows against any standards-compliant
-provider — Okta, Auth0, Entra ID, Keycloak, Zitadel, Cognito, Google, and more.
+IdP-agnostic OpenID Connect diagnostics for
+[swamp](https://github.com/swamp-club/swamp). Read-only troubleshooting of
+broken login flows against any standards-compliant provider — Okta, Auth0, Entra
+ID, Keycloak, Zitadel, Cognito, Google, and more.
 
 It exercises only the OpenID Connect Discovery, token, and JWT standards, so it
 works the same everywhere. The read-only methods need **no credentials and no
@@ -23,13 +24,13 @@ time.
 
 ## Methods
 
-| Method          | What it does                                                                                              |
-| --------------- | --------------------------------------------------------------------------------------------------------- |
-| `discover`      | Fetch `<issuer>/.well-known/openid-configuration` and validate it: issuer match, required endpoints, PKCE methods, scopes, grant types. |
-| `jwks`          | Fetch the provider JWKS and report each key's `kid`, `kty`, `alg`, `use`. Resolves the URI from a prior `discover` run or the `jwksUri` argument. |
-| `decode-token`  | Decode a JWT (header + claims) and sanity-check `alg`, `kid`, `iss`, `aud`, `exp`, `nbf`, `iat`. Optionally assert required claims are present. |
-| `exchange-code` | Exchange an OAuth2 authorization `code` at the token endpoint (confidential client; secret from a vault), then decode and claim-check the returned `id_token`. |
-| `resolve-groups`| Expand an Entra groups-overage reference: mint a Microsoft Graph token (client-credentials, secret from a vault) and call the `_claim_sources` endpoint from a prior token to fetch the real group list. |
+| Method           | What it does                                                                                                                                                                                             |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `discover`       | Fetch `<issuer>/.well-known/openid-configuration` and validate it: issuer match, required endpoints, PKCE methods, scopes, grant types.                                                                  |
+| `jwks`           | Fetch the provider JWKS and report each key's `kid`, `kty`, `alg`, `use`. Resolves the URI from a prior `discover` run or the `jwksUri` argument.                                                        |
+| `decode-token`   | Decode a JWT (header + claims) and sanity-check `alg`, `kid`, `iss`, `aud`, `exp`, `nbf`, `iat`. Optionally assert required claims are present.                                                          |
+| `exchange-code`  | Exchange an OAuth2 authorization `code` at the token endpoint (confidential client; secret from a vault), then decode and claim-check the returned `id_token`.                                           |
+| `resolve-groups` | Expand an Entra groups-overage reference: mint a Microsoft Graph token (client-credentials, secret from a vault) and call the `_claim_sources` endpoint from a prior token to fetch the real group list. |
 
 > **Signature verification:** `decode-token` and `exchange-code` decode and
 > inspect claims; they do **not** cryptographically verify the JWT signature.
@@ -44,13 +45,13 @@ must include). Results land in a separate `claimFindings` array on the `token`
 resource.
 
 Entra's **groups overage** — where a user in too many groups gets no inline
-`groups` claim, only `_claim_names`/`_claim_sources` pointers to Microsoft
-Graph — is detected and reported as an **informational** `groups-overage`
-finding. Because a consumer that resolves groups via Graph works fine with
-overage, it *satisfies* a `groups` requirement by default. Set
-`requireInlineGroups: true` when the consumer cannot call Graph and needs groups
-inline; overage then becomes an error. Use `resolve-groups` to expand the
-reference into the actual group list.
+`groups` claim, only `_claim_names`/`_claim_sources` pointers to Microsoft Graph
+— is detected and reported as an **informational** `groups-overage` finding.
+Because a consumer that resolves groups via Graph works fine with overage, it
+_satisfies_ a `groups` requirement by default. Set `requireInlineGroups: true`
+when the consumer cannot call Graph and needs groups inline; overage then
+becomes an error. Use `resolve-groups` to expand the reference into the actual
+group list.
 
 ## Inspecting claims behind an auth proxy (oauth2-proxy / Skipper / Pomerium)
 
@@ -62,12 +63,12 @@ and shows you the actual `id_token` claims (`groups`, `email`, `roles`, …).
 
 ## Global arguments
 
-| Argument           | Required | Default | Description                                                      |
-| ------------------ | -------- | ------- | ---------------------------------------------------------------- |
-| `issuer`           | yes      | —       | OIDC issuer / provider base URL.                                 |
-| `timeoutMs`        | no       | `15000` | Per-request HTTP timeout in milliseconds.                        |
-| `clockSkewSeconds` | no       | `120`   | Allowed clock skew when checking `exp` / `nbf` / `iat`.          |
-| `caCert`           | no       | —       | PEM CA certificate for internal / self-signed TLS endpoints.     |
+| Argument           | Required | Default | Description                                                  |
+| ------------------ | -------- | ------- | ------------------------------------------------------------ |
+| `issuer`           | yes      | —       | OIDC issuer / provider base URL.                             |
+| `timeoutMs`        | no       | `15000` | Per-request HTTP timeout in milliseconds.                    |
+| `clockSkewSeconds` | no       | `120`   | Allowed clock skew when checking `exp` / `nbf` / `iat`.      |
+| `caCert`           | no       | —       | PEM CA certificate for internal / self-signed TLS endpoints. |
 
 ## Quick start
 
@@ -107,8 +108,8 @@ swamp data query 'behavior("login-check") && name == "discovery"' \
 
 ## Composing with CEL
 
-`discover` captures the resolved endpoints, so downstream wiring never
-re-types them:
+`discover` captures the resolved endpoints, so downstream wiring never re-types
+them:
 
 ```
 data.latest("login-check", "discovery").attributes.tokenEndpoint
@@ -137,17 +138,20 @@ Run `discover` first so the token endpoint is resolved from stored data.
 
 ## Finding codes
 
-`discover`: `discovery-unreachable`, `discovery-not-json`, `issuer-missing`,
-`issuer-mismatch`, `endpoint-missing`, `userinfo-missing`, `pkce-unadvertised`,
-`pkce-no-s256`, `openid-scope-missing`.
+`discover`: `discovery-unreachable`, `discovery-not-json`, `discovery-error`
+(request threw: DNS, TLS, timeout), `discovery-schema-invalid` (record failed
+schema check), `discovery-field-type` (optional field has the wrong JSON type;
+ignored), `issuer-missing`, `issuer-mismatch`, `endpoint-missing`,
+`userinfo-missing`, `pkce-unadvertised`, `pkce-no-s256`, `openid-scope-missing`.
 
-`jwks`: `jwks-uri-unknown`, `jwks-unreachable`, `jwks-empty`,
-`kid-absent-multikey`.
+`jwks`: `jwks-uri-unknown`, `jwks-unreachable`, `jwks-error` (request threw),
+`jwks-empty`, `kid-absent-multikey`.
 
 `decode-token` / `exchange-code` (token checks): `token-malformed`,
-`token-undecodable`, `alg-missing`, `alg-none`, `kid-missing`, `kid-unknown`,
-`iss-missing`, `iss-mismatch`, `aud-missing`, `aud-mismatch`, `exp-missing`,
-`token-expired`, `token-not-yet-valid`, `iat-future`.
+`token-undecodable`, `token-error` (check threw), `alg-missing`, `alg-none`,
+`kid-missing`, `kid-unknown`, `iss-missing`, `iss-mismatch`, `aud-missing`,
+`aud-mismatch`, `exp-missing`, `token-expired`, `token-not-yet-valid`,
+`iat-future`.
 
 Claim assertion (`claimFindings`): `claim-missing`, `groups-overage` (info by
 default; error under `requireInlineGroups`), `groups-mismatch`.
@@ -159,6 +163,8 @@ default; error under `requireInlineGroups`), `groups-mismatch`.
 `resolve-groups`: `no-overage`, `overage-endpoint-missing`,
 `token-endpoint-unknown`, `graph-grant-<oauth-error>`, `graph-token-absent`,
 `overage-resolve-failed`, `groups-empty`, `resolve-groups-error`.
+`overage-endpoint-rewritten` (info): the `_claim_sources` URL pointed at the
+retired `graph.windows.net` host and was rewritten to `graph.microsoft.com`.
 
 ## Resolving groups behind an overage (Entra)
 
@@ -175,9 +181,9 @@ swamp data query 'behavior("login-check") && name == "groups"' \
   --select '{"count": attributes.count, "groups": attributes.groups}'
 ```
 
-The app registration must have Microsoft Graph **application** permissions
-(e.g. `GroupMember.Read.All` or `Directory.Read.All`) with admin consent, or
-the grant is rejected with a `graph-grant-*` finding.
+The app registration must have Microsoft Graph **application** permissions (e.g.
+`GroupMember.Read.All` or `Directory.Read.All`) with admin consent, or the grant
+is rejected with a `graph-grant-*` finding.
 
 ## License
 

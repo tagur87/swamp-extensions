@@ -41,6 +41,13 @@ const MAX_ERROR_BODY = 512;
 const DEFAULT_TIMEOUT_MS = 15_000;
 /** Tolerance applied to exp/nbf/iat comparisons to absorb clock skew. */
 const DEFAULT_CLOCK_SKEW_S = 120;
+const STRING_FIELDS = ["userinfo_endpoint", "end_session_endpoint"];
+const STRING_LIST_FIELDS = [
+  "scopes_supported",
+  "response_types_supported",
+  "grant_types_supported",
+  "code_challenge_methods_supported",
+];
 
 const GlobalArgsSchema = z.object({
   issuer: z.string().url().describe(
@@ -132,6 +139,15 @@ const GroupsSchema = z.object({
   resolvedAt: z.string(),
 });
 
+type Handles = { dataHandles: Array<{ name: string }> };
+type TokenSource = "decode" | "exchange";
+type TokenBase = { issuer: string; source: TokenSource; checkedAt: string };
+type ClaimOpts = {
+  requiredClaims?: string[];
+  expectedGroups?: string[];
+  requireInlineGroups?: boolean;
+};
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -146,6 +162,12 @@ function truncateBody(body: string): string {
   return body.slice(0, MAX_ERROR_BODY) + "… (truncated)";
 }
 
+const asStr = (v: unknown): string | undefined =>
+  typeof v === "string" ? v : undefined;
+
+const asStrs = (v: unknown): string[] | undefined =>
+  Array.isArray(v) && v.every((x) => typeof x === "string") ? v : undefined;
+
 /** Build the discovery document URL from an issuer, per OIDC Discovery 1.0. */
 export function discoveryUrl(issuer: string): string {
   const trimmed = issuer.replace(/\/+$/, "");
@@ -159,6 +181,25 @@ export function base64UrlDecode(segment: string): string {
   const binary = atob(padded);
   const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
   return new TextDecoder().decode(bytes);
+}
+
+function decodeJwt(
+  token: string,
+): { header: Record<string, unknown>; claims: Record<string, unknown> } {
+  const [h, p] = token.split(".");
+  return {
+    header: JSON.parse(base64UrlDecode(h)),
+    claims: JSON.parse(base64UrlDecode(p)),
+  };
+}
+
+function parseObject(raw: string): Record<string, unknown> {
+  try {
+    const parsed = raw ? JSON.parse(raw) : {};
+    return typeof parsed === "object" && parsed !== null ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
 /** Fetch JSON with a timeout, returning status alongside the parsed body. */
@@ -195,6 +236,14 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
+function wrongTypeFinding(field: string, expected: string): Finding {
+  return {
+    severity: "error",
+    code: "discovery-field-type",
+    message: `Discovery field '${field}' is not ${expected}; it is ignored.`,
+  };
+}
+
 /** Validate a discovery document, accumulating findings. */
 export function validateDiscovery(
   requestedIssuer: string,
@@ -203,9 +252,7 @@ export function validateDiscovery(
   const findings: Finding[] = [];
   const requested = requestedIssuer.replace(/\/+$/, "");
 
-  const resolvedIssuer = typeof doc.issuer === "string"
-    ? doc.issuer
-    : undefined;
+  const resolvedIssuer = asStr(doc.issuer);
   if (!resolvedIssuer) {
     findings.push({
       severity: "error",
@@ -248,6 +295,17 @@ export function validateDiscovery(
         "No 'userinfo_endpoint'. OIDC clients that read profile claims from " +
         "userinfo will have nothing to call.",
     });
+  }
+
+  for (const field of STRING_FIELDS) {
+    if (doc[field] !== undefined && asStr(doc[field]) === undefined) {
+      findings.push(wrongTypeFinding(field, "a string"));
+    }
+  }
+  for (const field of STRING_LIST_FIELDS) {
+    if (doc[field] !== undefined && asStrs(doc[field]) === undefined) {
+      findings.push(wrongTypeFinding(field, "an array of strings"));
+    }
   }
 
   const pkce = doc.code_challenge_methods_supported;
@@ -582,6 +640,93 @@ type MethodContext = {
   ) => Promise<{ name: string }>;
 };
 
+/** Write a resource and warn with its error codes. Codes only: messages can echo response bodies. */
+async function record(
+  context: MethodContext,
+  spec: string,
+  data: Record<string, unknown>,
+): Promise<Handles> {
+  const errorCodes = ((data.findings ?? []) as Finding[])
+    .filter((f) => f.severity === "error")
+    .map((f) => f.code);
+  if (errorCodes.length > 0) {
+    context.logger.warning("{spec} recorded error(s): {codes}", {
+      spec,
+      codes: errorCodes.join(", "),
+    });
+  }
+  const handle = await context.writeResource(spec, spec, data);
+  return { dataHandles: [handle] };
+}
+
+function tokenFailure(
+  context: MethodContext,
+  base: TokenBase,
+  code: string,
+  message: string,
+): Promise<Handles> {
+  return record(context, "token", {
+    ...base,
+    valid: false,
+    header: {},
+    claims: {},
+    findings: [{ severity: "error", code, message }],
+    claimFindings: [],
+  });
+}
+
+async function readJwksKids(
+  context: MethodContext,
+): Promise<string[] | undefined> {
+  const prior = await context.readResource("jwks");
+  const keys = prior?.keys;
+  if (!Array.isArray(keys)) return undefined;
+  return (keys as Array<Record<string, unknown>>)
+    .map((k) => asStr(k.kid))
+    .filter((k): k is string => k !== undefined);
+}
+
+async function recordToken(
+  context: MethodContext,
+  source: TokenSource,
+  checkedAt: string,
+  header: Record<string, unknown>,
+  claims: Record<string, unknown>,
+  opts: ClaimOpts & { expectedAudience?: string },
+): Promise<Handles> {
+  const { issuer, clockSkewSeconds } = context.globalArgs;
+  const findings = validateToken(header, claims, {
+    issuer,
+    skewSeconds: clockSkewSeconds,
+    nowSeconds: Math.floor(Date.now() / 1000),
+    expectedAudience: opts.expectedAudience,
+    jwksKids: await readJwksKids(context),
+  });
+  const claimFindings = validateClaims(claims, opts);
+  const valid = ![...findings, ...claimFindings].some(
+    (f) => f.severity === "error",
+  );
+  context.logger.info("Token checked ({source}): valid={valid}", {
+    source,
+    valid,
+  });
+  return await record(context, "token", {
+    issuer,
+    valid,
+    header,
+    claims,
+    kid: asStr(header.kid),
+    algorithm: asStr(header.alg),
+    expiresAt: toIso(claims.exp),
+    notBefore: toIso(claims.nbf),
+    issuedAt: toIso(claims.iat),
+    findings,
+    claimFindings,
+    source,
+    checkedAt,
+  });
+}
+
 /** IdP-agnostic OpenID Connect diagnostics. */
 export const model = {
   type: "@tagur/oidc-diagnose",
@@ -641,13 +786,14 @@ export const model = {
       execute: async (
         _args: Record<string, never>,
         context: MethodContext,
-      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+      ): Promise<Handles> => {
         const { issuer } = context.globalArgs;
         const url = discoveryUrl(issuer);
-        const client = makeClient(context.globalArgs);
         const checkedAt = new Date().toISOString();
+        let client: Deno.HttpClient | undefined;
 
         try {
+          client = makeClient(context.globalArgs);
           context.logger.info("Fetching discovery document {url}", { url });
           const res = await fetchJson(
             url,
@@ -657,7 +803,7 @@ export const model = {
           );
 
           if (!res.ok || typeof res.body !== "object" || res.body === null) {
-            const data: Record<string, unknown> = {
+            return await record(context, "discovery", {
               issuer,
               reachable: res.ok,
               statusCode: res.status,
@@ -674,53 +820,58 @@ export const model = {
                   }`,
               }],
               checkedAt,
-            };
-            const handle = await context.writeResource(
-              "discovery",
-              "discovery",
-              data,
-            );
-            return { dataHandles: [handle] };
+            });
           }
 
           const doc = res.body as Record<string, unknown>;
-          const findings = validateDiscovery(issuer, doc);
-
           const data: Record<string, unknown> = {
             issuer,
             reachable: true,
             statusCode: res.status,
             discoveryUrl: url,
-            resolvedIssuer: typeof doc.issuer === "string"
-              ? doc.issuer
-              : undefined,
-            authorizationEndpoint: doc.authorization_endpoint,
-            tokenEndpoint: doc.token_endpoint,
-            jwksUri: doc.jwks_uri,
-            userinfoEndpoint: doc.userinfo_endpoint,
-            endSessionEndpoint: doc.end_session_endpoint,
-            scopesSupported: doc.scopes_supported,
-            responseTypesSupported: doc.response_types_supported,
-            grantTypesSupported: doc.grant_types_supported,
-            codeChallengeMethodsSupported: doc.code_challenge_methods_supported,
-            findings,
+            resolvedIssuer: asStr(doc.issuer),
+            authorizationEndpoint: asStr(doc.authorization_endpoint),
+            tokenEndpoint: asStr(doc.token_endpoint),
+            jwksUri: asStr(doc.jwks_uri),
+            userinfoEndpoint: asStr(doc.userinfo_endpoint),
+            endSessionEndpoint: asStr(doc.end_session_endpoint),
+            scopesSupported: asStrs(doc.scopes_supported),
+            responseTypesSupported: asStrs(doc.response_types_supported),
+            grantTypesSupported: asStrs(doc.grant_types_supported),
+            codeChallengeMethodsSupported: asStrs(
+              doc.code_challenge_methods_supported,
+            ),
+            findings: validateDiscovery(issuer, doc),
             checkedAt,
           };
 
-          const errors = findings.filter((f) => f.severity === "error").length;
+          const parsed = DiscoverySchema.safeParse(data);
+          if (!parsed.success) {
+            return await record(context, "discovery", {
+              issuer,
+              reachable: true,
+              statusCode: res.status,
+              discoveryUrl: url,
+              findings: [{
+                severity: "error",
+                code: "discovery-schema-invalid",
+                message: "Discovery record failed schema validation: " +
+                  parsed.error.issues.map((i) => i.path.join(".")).join(", ") +
+                  ".",
+              }],
+              checkedAt,
+            });
+          }
+
+          const errors = (data.findings as Finding[])
+            .filter((f) => f.severity === "error").length;
           context.logger.info(
             "Discovery validated: {errors} error finding(s), {total} total",
-            { errors, total: findings.length },
+            { errors, total: (data.findings as Finding[]).length },
           );
-
-          const handle = await context.writeResource(
-            "discovery",
-            "discovery",
-            data,
-          );
-          return { dataHandles: [handle] };
+          return await record(context, "discovery", data);
         } catch (err) {
-          const data: Record<string, unknown> = {
+          return await record(context, "discovery", {
             issuer,
             reachable: false,
             discoveryUrl: url,
@@ -732,13 +883,7 @@ export const model = {
               }`,
             }],
             checkedAt,
-          };
-          const handle = await context.writeResource(
-            "discovery",
-            "discovery",
-            data,
-          );
-          return { dataHandles: [handle] };
+          });
         } finally {
           client?.close();
         }
@@ -757,39 +902,36 @@ export const model = {
       execute: async (
         args: { jwksUri?: string },
         context: MethodContext,
-      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+      ): Promise<Handles> => {
         const { issuer } = context.globalArgs;
-        const client = makeClient(context.globalArgs);
         const checkedAt = new Date().toISOString();
-
+        let client: Deno.HttpClient | undefined;
         let jwksUri = args.jwksUri;
-        if (!jwksUri) {
-          const prior = await context.readResource("discovery");
-          if (prior && typeof prior.jwksUri === "string") {
-            jwksUri = prior.jwksUri;
-          }
-        }
-
-        if (!jwksUri) {
-          const data: Record<string, unknown> = {
-            issuer,
-            reachable: false,
-            keyCount: 0,
-            keys: [],
-            findings: [{
-              severity: "error",
-              code: "jwks-uri-unknown",
-              message:
-                "No JWKS URI available. Run 'discover' first or pass the " +
-                "'jwksUri' argument.",
-            }],
-            checkedAt,
-          };
-          const handle = await context.writeResource("jwks", "jwks", data);
-          return { dataHandles: [handle] };
-        }
 
         try {
+          client = makeClient(context.globalArgs);
+          if (!jwksUri) {
+            const prior = await context.readResource("discovery");
+            jwksUri = asStr(prior?.jwksUri);
+          }
+
+          if (!jwksUri) {
+            return await record(context, "jwks", {
+              issuer,
+              reachable: false,
+              keyCount: 0,
+              keys: [],
+              findings: [{
+                severity: "error",
+                code: "jwks-uri-unknown",
+                message:
+                  "No JWKS URI available. Run 'discover' first or pass the " +
+                  "'jwksUri' argument.",
+              }],
+              checkedAt,
+            });
+          }
+
           context.logger.info("Fetching JWKS {url}", { url: jwksUri });
           const res = await fetchJson(
             jwksUri,
@@ -822,10 +964,10 @@ export const model = {
           const keys = keysRaw.map((k) => {
             const key = k as Record<string, unknown>;
             return {
-              kid: typeof key.kid === "string" ? key.kid : undefined,
-              kty: typeof key.kty === "string" ? key.kty : undefined,
-              alg: typeof key.alg === "string" ? key.alg : undefined,
-              use: typeof key.use === "string" ? key.use : undefined,
+              kid: asStr(key.kid),
+              kty: asStr(key.kty),
+              alg: asStr(key.alg),
+              use: asStr(key.use),
             };
           });
 
@@ -839,7 +981,10 @@ export const model = {
             });
           }
 
-          const data: Record<string, unknown> = {
+          context.logger.info("JWKS fetched: {count} key(s)", {
+            count: keys.length,
+          });
+          return await record(context, "jwks", {
             issuer,
             reachable: res.ok,
             statusCode: res.status,
@@ -848,14 +993,9 @@ export const model = {
             keys,
             findings,
             checkedAt,
-          };
-          context.logger.info("JWKS fetched: {count} key(s)", {
-            count: keys.length,
           });
-          const handle = await context.writeResource("jwks", "jwks", data);
-          return { dataHandles: [handle] };
         } catch (err) {
-          const data: Record<string, unknown> = {
+          return await record(context, "jwks", {
             issuer,
             reachable: false,
             jwksUri,
@@ -867,9 +1007,7 @@ export const model = {
               message: `Could not fetch JWKS: ${errorMessage(err)}`,
             }],
             checkedAt,
-          };
-          const handle = await context.writeResource("jwks", "jwks", data);
-          return { dataHandles: [handle] };
+          });
         } finally {
           client?.close();
         }
@@ -917,113 +1055,56 @@ export const model = {
           requireInlineGroups?: boolean;
         },
         context: MethodContext,
-      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { issuer, clockSkewSeconds } = context.globalArgs;
-        const checkedAt = new Date().toISOString();
-        const nowSeconds = Math.floor(Date.now() / 1000);
-
-        const parts = args.token.split(".");
-        if (parts.length < 2) {
-          const data: Record<string, unknown> = {
-            issuer,
-            valid: false,
-            header: {},
-            claims: {},
-            findings: [{
-              severity: "error",
-              code: "token-malformed",
-              message:
-                "Token is not a JWT: expected at least header.payload segments.",
-            }],
-            claimFindings: [],
-            source: "decode",
-            checkedAt,
-          };
-          const handle = await context.writeResource("token", "token", data);
-          return { dataHandles: [handle] };
-        }
-
-        let header: Record<string, unknown>;
-        let claims: Record<string, unknown>;
-        try {
-          header = JSON.parse(base64UrlDecode(parts[0]));
-          claims = JSON.parse(base64UrlDecode(parts[1]));
-        } catch (err) {
-          const data: Record<string, unknown> = {
-            issuer,
-            valid: false,
-            header: {},
-            claims: {},
-            findings: [{
-              severity: "error",
-              code: "token-undecodable",
-              message: `Could not base64url-decode JWT segments: ${
-                errorMessage(err)
-              }`,
-            }],
-            claimFindings: [],
-            source: "decode",
-            checkedAt,
-          };
-          const handle = await context.writeResource("token", "token", data);
-          return { dataHandles: [handle] };
-        }
-
-        // Pull known key ids from a prior jwks run, if present, to catch
-        // kid mismatches without re-fetching.
-        let jwksKids: string[] | undefined;
-        const priorJwks = await context.readResource("jwks");
-        if (priorJwks && Array.isArray(priorJwks.keys)) {
-          jwksKids = (priorJwks.keys as Array<Record<string, unknown>>)
-            .map((k) => (typeof k.kid === "string" ? k.kid : undefined))
-            .filter((k): k is string => k !== undefined);
-        }
-
-        const findings = validateToken(header, claims, {
-          issuer,
-          skewSeconds: clockSkewSeconds,
-          nowSeconds,
-          expectedAudience: args.expectedAudience,
-          jwksKids,
-        });
-
-        const claimFindings = validateClaims(claims, {
-          requiredClaims: args.requiredClaims,
-          expectedGroups: args.expectedGroups,
-          requireInlineGroups: args.requireInlineGroups,
-        });
-
-        const valid = ![...findings, ...claimFindings].some(
-          (f) => f.severity === "error",
-        );
-        const data: Record<string, unknown> = {
-          issuer,
-          valid,
-          header,
-          claims,
-          kid: typeof header.kid === "string" ? header.kid : undefined,
-          algorithm: typeof header.alg === "string" ? header.alg : undefined,
-          expiresAt: toIso(claims.exp),
-          notBefore: toIso(claims.nbf),
-          issuedAt: toIso(claims.iat),
-          findings,
-          claimFindings,
+      ): Promise<Handles> => {
+        const base: TokenBase = {
+          issuer: context.globalArgs.issuer,
           source: "decode",
-          checkedAt,
+          checkedAt: new Date().toISOString(),
         };
 
-        context.logger.info(
-          "Token decoded: valid={valid}, {errors} error finding(s), " +
-            "{claimErrors} claim error(s)",
-          {
-            valid,
-            errors: findings.filter((f) => f.severity === "error").length,
-            claimErrors:
-              claimFindings.filter((f) => f.severity === "error").length,
-          },
-        );
-        const handle = await context.writeResource("token", "token", data);
-        return { dataHandles: [handle] };
+        try {
+          if (args.token.split(".").length < 2) {
+            return await tokenFailure(
+              context,
+              base,
+              "token-malformed",
+              "Token is not a JWT: expected at least header.payload segments.",
+            );
+          }
+
+          let decoded: ReturnType<typeof decodeJwt>;
+          try {
+            decoded = decodeJwt(args.token);
+          } catch (err) {
+            return await tokenFailure(
+              context,
+              base,
+              "token-undecodable",
+              `Could not base64url-decode JWT segments: ${errorMessage(err)}`,
+            );
+          }
+
+          return await recordToken(
+            context,
+            "decode",
+            base.checkedAt,
+            decoded.header,
+            decoded.claims,
+            {
+              expectedAudience: args.expectedAudience,
+              requiredClaims: args.requiredClaims,
+              expectedGroups: args.expectedGroups,
+              requireInlineGroups: args.requireInlineGroups,
+            },
+          );
+        } catch (err) {
+          return await tokenFailure(
+            context,
+            base,
+            "token-error",
+            `Token check failed: ${errorMessage(err)}`,
+          );
+        }
       },
     },
     "exchange-code": {
@@ -1078,41 +1159,29 @@ export const model = {
           requireInlineGroups?: boolean;
         },
         context: MethodContext,
-      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const { issuer, clockSkewSeconds } = context.globalArgs;
-        const checkedAt = new Date().toISOString();
-        const client = makeClient(context.globalArgs);
-
-        // Resolve the token endpoint from a prior discover run.
-        let tokenEndpoint: string | undefined;
-        const priorDiscovery = await context.readResource("discovery");
-        if (
-          priorDiscovery && typeof priorDiscovery.tokenEndpoint === "string"
-        ) {
-          tokenEndpoint = priorDiscovery.tokenEndpoint;
-        }
-        if (!tokenEndpoint) {
-          const data: Record<string, unknown> = {
-            issuer,
-            valid: false,
-            header: {},
-            claims: {},
-            findings: [{
-              severity: "error",
-              code: "token-endpoint-unknown",
-              message:
-                "No token endpoint available. Run 'discover' first so the " +
-                "token_endpoint can be resolved.",
-            }],
-            claimFindings: [],
-            source: "exchange",
-            checkedAt,
-          };
-          const handle = await context.writeResource("token", "token", data);
-          return { dataHandles: [handle] };
-        }
+      ): Promise<Handles> => {
+        const { issuer } = context.globalArgs;
+        const base: TokenBase = {
+          issuer,
+          source: "exchange",
+          checkedAt: new Date().toISOString(),
+        };
+        let client: Deno.HttpClient | undefined;
 
         try {
+          client = makeClient(context.globalArgs);
+          const priorDiscovery = await context.readResource("discovery");
+          const tokenEndpoint = asStr(priorDiscovery?.tokenEndpoint);
+          if (!tokenEndpoint) {
+            return await tokenFailure(
+              context,
+              base,
+              "token-endpoint-unknown",
+              "No token endpoint available. Run 'discover' first so the " +
+                "token_endpoint can be resolved.",
+            );
+          }
+
           const form = new URLSearchParams({
             grant_type: "authorization_code",
             code: args.code,
@@ -1126,8 +1195,6 @@ export const model = {
             endpoint: tokenEndpoint,
           });
 
-          const timeout = AbortSignal.timeout(context.globalArgs.timeoutMs);
-          const combined = AbortSignal.any([context.signal, timeout]);
           const init: RequestInit & { client?: Deno.HttpClient } = {
             method: "POST",
             headers: {
@@ -1135,168 +1202,73 @@ export const model = {
               Accept: "application/json",
             },
             body: form.toString(),
-            signal: combined,
+            signal: AbortSignal.any([
+              context.signal,
+              AbortSignal.timeout(context.globalArgs.timeoutMs),
+            ]),
           };
           if (client) init.client = client;
 
           const resp = await fetch(tokenEndpoint, init);
           const rawBody = await resp.text().catch(() => "");
-          let body: Record<string, unknown> = {};
-          try {
-            body = rawBody ? JSON.parse(rawBody) : {};
-          } catch {
-            body = {};
-          }
+          const body = parseObject(rawBody);
 
           if (!resp.ok) {
             // OAuth2 error responses carry 'error' / 'error_description'.
-            const oauthErr = typeof body.error === "string"
-              ? body.error
-              : `http_${resp.status}`;
-            const desc = typeof body.error_description === "string"
-              ? body.error_description
-              : truncateBody(rawBody);
-            const data: Record<string, unknown> = {
-              issuer,
-              valid: false,
-              header: {},
-              claims: {},
-              findings: [{
-                severity: "error",
-                code: `exchange-${oauthErr}`,
-                message: `Token exchange failed (${oauthErr}): ${desc}`,
-              }],
-              claimFindings: [],
-              source: "exchange",
-              checkedAt,
-            };
-            const handle = await context.writeResource("token", "token", data);
-            return { dataHandles: [handle] };
+            const oauthErr = asStr(body.error) ?? `http_${resp.status}`;
+            const desc = asStr(body.error_description) ??
+              truncateBody(rawBody);
+            return await tokenFailure(
+              context,
+              base,
+              `exchange-${oauthErr}`,
+              `Token exchange failed (${oauthErr}): ${desc}`,
+            );
           }
 
-          const idToken = typeof body.id_token === "string"
-            ? body.id_token
-            : undefined;
+          const idToken = asStr(body.id_token);
           if (!idToken) {
-            const data: Record<string, unknown> = {
-              issuer,
-              valid: false,
-              header: {},
-              claims: {},
-              findings: [{
-                severity: "error",
-                code: "id-token-absent",
-                message:
-                  "Exchange succeeded but the response has no 'id_token'. " +
-                  "Ensure the 'openid' scope was requested in the authorize " +
-                  "step.",
-              }],
-              claimFindings: [],
-              source: "exchange",
-              checkedAt,
-            };
-            const handle = await context.writeResource("token", "token", data);
-            return { dataHandles: [handle] };
+            return await tokenFailure(
+              context,
+              base,
+              "id-token-absent",
+              "Exchange succeeded but the response has no 'id_token'. Ensure " +
+                "the 'openid' scope was requested in the authorize step.",
+            );
           }
 
-          const parts = idToken.split(".");
-          let header: Record<string, unknown>;
-          let claims: Record<string, unknown>;
+          let decoded: ReturnType<typeof decodeJwt>;
           try {
-            header = JSON.parse(base64UrlDecode(parts[0]));
-            claims = JSON.parse(base64UrlDecode(parts[1]));
+            decoded = decodeJwt(idToken);
           } catch (err) {
-            const data: Record<string, unknown> = {
-              issuer,
-              valid: false,
-              header: {},
-              claims: {},
-              findings: [{
-                severity: "error",
-                code: "token-undecodable",
-                message: `Could not decode the returned id_token: ${
-                  errorMessage(err)
-                }`,
-              }],
-              claimFindings: [],
-              source: "exchange",
-              checkedAt,
-            };
-            const handle = await context.writeResource("token", "token", data);
-            return { dataHandles: [handle] };
+            return await tokenFailure(
+              context,
+              base,
+              "token-undecodable",
+              `Could not decode the returned id_token: ${errorMessage(err)}`,
+            );
           }
 
-          let jwksKids: string[] | undefined;
-          const priorJwks = await context.readResource("jwks");
-          if (priorJwks && Array.isArray(priorJwks.keys)) {
-            jwksKids = (priorJwks.keys as Array<Record<string, unknown>>)
-              .map((k) => (typeof k.kid === "string" ? k.kid : undefined))
-              .filter((k): k is string => k !== undefined);
-          }
-
-          const nowSeconds = Math.floor(Date.now() / 1000);
-          const findings = validateToken(header, claims, {
-            issuer,
-            skewSeconds: clockSkewSeconds,
-            nowSeconds,
-            expectedAudience: args.clientId,
-            jwksKids,
-          });
-          const claimFindings = validateClaims(claims, {
-            requiredClaims: args.requiredClaims,
-            expectedGroups: args.expectedGroups,
-            requireInlineGroups: args.requireInlineGroups,
-          });
-
-          const valid = ![...findings, ...claimFindings].some(
-            (f) => f.severity === "error",
-          );
-          const data: Record<string, unknown> = {
-            issuer,
-            valid,
-            header,
-            claims,
-            kid: typeof header.kid === "string" ? header.kid : undefined,
-            algorithm: typeof header.alg === "string" ? header.alg : undefined,
-            expiresAt: toIso(claims.exp),
-            notBefore: toIso(claims.nbf),
-            issuedAt: toIso(claims.iat),
-            findings,
-            claimFindings,
-            source: "exchange",
-            checkedAt,
-          };
-
-          context.logger.info(
-            "Code exchanged: valid={valid}, {errors} error(s), " +
-              "{claimErrors} claim error(s)",
+          return await recordToken(
+            context,
+            "exchange",
+            base.checkedAt,
+            decoded.header,
+            decoded.claims,
             {
-              valid,
-              errors: findings.filter((f) => f.severity === "error").length,
-              claimErrors: claimFindings.filter((f) =>
-                f.severity === "error"
-              ).length,
+              expectedAudience: args.clientId,
+              requiredClaims: args.requiredClaims,
+              expectedGroups: args.expectedGroups,
+              requireInlineGroups: args.requireInlineGroups,
             },
           );
-          const handle = await context.writeResource("token", "token", data);
-          return { dataHandles: [handle] };
         } catch (err) {
-          const data: Record<string, unknown> = {
-            issuer,
-            valid: false,
-            header: {},
-            claims: {},
-            findings: [{
-              severity: "error",
-              code: "exchange-error",
-              message: `Token exchange request failed: ${errorMessage(err)}`,
-            }],
-            claimFindings: [],
-            source: "exchange",
-            checkedAt,
-          };
-          const handle = await context.writeResource("token", "token", data);
-          return { dataHandles: [handle] };
+          return await tokenFailure(
+            context,
+            base,
+            "exchange-error",
+            `Token exchange request failed: ${errorMessage(err)}`,
+          );
         } finally {
           client?.close();
         }
@@ -1329,17 +1301,14 @@ export const model = {
       execute: async (
         args: { clientId: string; clientSecret: string; graphScope: string },
         context: MethodContext,
-      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+      ): Promise<Handles> => {
         const { issuer } = context.globalArgs;
-        const client = makeClient(context.globalArgs);
         const resolvedAt = new Date().toISOString();
+        let client: Deno.HttpClient | undefined;
+        let endpoint: string | undefined;
 
-        const fail = async (
-          code: string,
-          message: string,
-          endpoint?: string,
-        ) => {
-          const data: Record<string, unknown> = {
+        const fail = (code: string, message: string) =>
+          record(context, "groups", {
             issuer,
             resolved: false,
             endpoint,
@@ -1347,59 +1316,51 @@ export const model = {
             groups: [],
             findings: [{ severity: "error", code, message }],
             resolvedAt,
-          };
-          const handle = await context.writeResource("groups", "groups", data);
-          return { dataHandles: [handle] };
-        };
-
-        // The overage endpoint lives in the prior token's _claim_sources.
-        const priorToken = await context.readResource("token");
-        const claims = priorToken?.claims as
-          | Record<string, unknown>
-          | undefined;
-        const claimNames = claims?._claim_names as
-          | Record<string, unknown>
-          | undefined;
-        const claimSources = claims?._claim_sources as
-          | Record<string, { endpoint?: string }>
-          | undefined;
-        if (!claims || !claimNames || !claimSources) {
-          return await fail(
-            "no-overage",
-            "No groups-overage reference found. Run exchange-code (or " +
-              "decode-token) first on a token that has _claim_names/" +
-              "_claim_sources for 'groups'.",
-          );
-        }
-        const sourceKey = typeof claimNames.groups === "string"
-          ? claimNames.groups
-          : undefined;
-        const endpoint = sourceKey
-          ? claimSources[sourceKey]?.endpoint
-          : undefined;
-        if (!endpoint) {
-          return await fail(
-            "overage-endpoint-missing",
-            "The token has a groups _claim_names entry but no matching " +
-              "_claim_sources endpoint.",
-          );
-        }
-
-        // Resolve the token endpoint from discovery for the Graph token grant.
-        const priorDiscovery = await context.readResource("discovery");
-        const tokenEndpoint = typeof priorDiscovery?.tokenEndpoint === "string"
-          ? priorDiscovery.tokenEndpoint
-          : undefined;
-        if (!tokenEndpoint) {
-          return await fail(
-            "token-endpoint-unknown",
-            "No token endpoint available for the client-credentials grant. " +
-              "Run 'discover' first.",
-            endpoint,
-          );
-        }
+          });
 
         try {
+          client = makeClient(context.globalArgs);
+
+          // The overage endpoint lives in the prior token's _claim_sources.
+          const priorToken = await context.readResource("token");
+          const claims = priorToken?.claims as
+            | Record<string, unknown>
+            | undefined;
+          const claimNames = claims?._claim_names as
+            | Record<string, unknown>
+            | undefined;
+          const claimSources = claims?._claim_sources as
+            | Record<string, { endpoint?: string }>
+            | undefined;
+          if (!claims || !claimNames || !claimSources) {
+            return await fail(
+              "no-overage",
+              "No groups-overage reference found. Run exchange-code (or " +
+                "decode-token) first on a token that has _claim_names/" +
+                "_claim_sources for 'groups'.",
+            );
+          }
+          const sourceKey = asStr(claimNames.groups);
+          endpoint = sourceKey ? claimSources[sourceKey]?.endpoint : undefined;
+          if (!endpoint) {
+            return await fail(
+              "overage-endpoint-missing",
+              "The token has a groups _claim_names entry but no matching " +
+                "_claim_sources endpoint.",
+            );
+          }
+
+          // Resolve the token endpoint from discovery for the Graph token grant.
+          const priorDiscovery = await context.readResource("discovery");
+          const tokenEndpoint = asStr(priorDiscovery?.tokenEndpoint);
+          if (!tokenEndpoint) {
+            return await fail(
+              "token-endpoint-unknown",
+              "No token endpoint available for the client-credentials grant. " +
+                "Run 'discover' first.",
+            );
+          }
+
           // 1. Client-credentials grant for a Graph token.
           const grantForm = new URLSearchParams({
             grant_type: "client_credentials",
@@ -1407,8 +1368,6 @@ export const model = {
             client_secret: args.clientSecret,
             scope: args.graphScope,
           });
-          const timeout1 = AbortSignal.timeout(context.globalArgs.timeoutMs);
-          const combined1 = AbortSignal.any([context.signal, timeout1]);
           const grantInit: RequestInit & { client?: Deno.HttpClient } = {
             method: "POST",
             headers: {
@@ -1416,7 +1375,10 @@ export const model = {
               Accept: "application/json",
             },
             body: grantForm.toString(),
-            signal: combined1,
+            signal: AbortSignal.any([
+              context.signal,
+              AbortSignal.timeout(context.globalArgs.timeoutMs),
+            ]),
           };
           if (client) grantInit.client = client;
 
@@ -1425,47 +1387,34 @@ export const model = {
           });
           const grantResp = await fetch(tokenEndpoint, grantInit);
           const grantRaw = await grantResp.text().catch(() => "");
-          let grantBody: Record<string, unknown> = {};
-          try {
-            grantBody = grantRaw ? JSON.parse(grantRaw) : {};
-          } catch {
-            grantBody = {};
-          }
+          const grantBody = parseObject(grantRaw);
           if (!grantResp.ok) {
-            const oauthErr = typeof grantBody.error === "string"
-              ? grantBody.error
-              : `http_${grantResp.status}`;
-            const desc = typeof grantBody.error_description === "string"
-              ? grantBody.error_description
-              : truncateBody(grantRaw);
+            const oauthErr = asStr(grantBody.error) ??
+              `http_${grantResp.status}`;
+            const desc = asStr(grantBody.error_description) ??
+              truncateBody(grantRaw);
             return await fail(
               `graph-grant-${oauthErr}`,
               `Client-credentials grant for a Graph token failed ` +
                 `(${oauthErr}): ${desc}. The app registration likely lacks ` +
                 `Graph application permissions with admin consent.`,
-              endpoint,
             );
           }
-          const graphToken = typeof grantBody.access_token === "string"
-            ? grantBody.access_token
-            : undefined;
+          const graphToken = asStr(grantBody.access_token);
           if (!graphToken) {
             return await fail(
               "graph-token-absent",
               "Client-credentials grant succeeded but returned no " +
                 "access_token.",
-              endpoint,
             );
           }
 
-          // 2. Call the overage endpoint. Entra still advertises the retired
-          //    Azure AD Graph host; rewrite it to Microsoft Graph. A
-          //    getMemberObjects endpoint is a POST with a body; a memberOf-style
-          //    collection endpoint is a GET.
+          // 2. Call the overage endpoint. A getMemberObjects endpoint is a POST
+          //    with a body; a memberOf-style collection endpoint is a GET.
           const normalized = normalizeOverageEndpoint(endpoint);
-          const resolveFindings: Finding[] = [];
+          const findings: Finding[] = [];
           if (normalized.rewritten) {
-            resolveFindings.push({
+            findings.push({
               severity: "info",
               code: "overage-endpoint-rewritten",
               message:
@@ -1476,8 +1425,6 @@ export const model = {
             });
           }
           const isPost = normalized.url.includes("getMemberObjects");
-          const timeout2 = AbortSignal.timeout(context.globalArgs.timeoutMs);
-          const combined2 = AbortSignal.any([context.signal, timeout2]);
           const callInit: RequestInit & { client?: Deno.HttpClient } = {
             method: isPost ? "POST" : "GET",
             headers: {
@@ -1488,7 +1435,10 @@ export const model = {
             body: isPost
               ? JSON.stringify({ securityEnabledOnly: false })
               : undefined,
-            signal: combined2,
+            signal: AbortSignal.any([
+              context.signal,
+              AbortSignal.timeout(context.globalArgs.timeoutMs),
+            ]),
           };
           if (client) callInit.client = client;
 
@@ -1503,22 +1453,14 @@ export const model = {
               `Graph overage endpoint returned ${resp.status}: ${
                 truncateBody(raw)
               }`,
-              endpoint,
             );
           }
-          let body: Record<string, unknown> = {};
-          try {
-            body = raw ? JSON.parse(raw) : {};
-          } catch {
-            body = {};
-          }
-          // Both shapes return the ids under "value".
-          const value = Array.isArray(body.value) ? body.value : [];
-          const groups = value.filter(
-            (g): g is string => typeof g === "string",
-          );
 
-          const findings: Finding[] = [...resolveFindings];
+          // Both shapes return the ids under "value".
+          const value = parseObject(raw).value;
+          const groups = Array.isArray(value)
+            ? value.filter((g): g is string => typeof g === "string")
+            : [];
           if (groups.length === 0) {
             findings.push({
               severity: "info",
@@ -1528,7 +1470,10 @@ export const model = {
             });
           }
 
-          const data: Record<string, unknown> = {
+          context.logger.info("Resolved {count} group(s)", {
+            count: groups.length,
+          });
+          return await record(context, "groups", {
             issuer,
             resolved: true,
             endpoint,
@@ -1536,17 +1481,11 @@ export const model = {
             groups,
             findings,
             resolvedAt,
-          };
-          context.logger.info("Resolved {count} group(s)", {
-            count: groups.length,
           });
-          const handle = await context.writeResource("groups", "groups", data);
-          return { dataHandles: [handle] };
         } catch (err) {
           return await fail(
             "resolve-groups-error",
             `Resolving groups failed: ${errorMessage(err)}`,
-            endpoint,
           );
         } finally {
           client?.close();

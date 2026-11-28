@@ -9,12 +9,14 @@
 import {
   assertEquals,
   assertExists,
+  assertMatch,
+  assertNotEquals,
   assertRejects,
   assertStringIncludes,
 } from "jsr:@std/assert@1.0.19";
 import { createModelTestContext } from "jsr:@swamp-club/swamp-testing@0.20260706.24";
 import { PDFDocument, StandardFonts } from "npm:pdf-lib@1.17.1";
-import { model } from "./pdf.ts";
+import { instanceName, model, parsePdfDate } from "./pdf.ts";
 
 type MethodCtx = Parameters<typeof model.methods.extract.execute>[1];
 
@@ -29,7 +31,10 @@ function ctx() {
 }
 
 /** Create a minimal PDF with the given text content and return the bytes. */
-async function createTestPdf(text: string, title?: string): Promise<Uint8Array> {
+async function createTestPdf(
+  text: string,
+  title?: string,
+): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
   if (title) doc.setTitle(title);
   doc.setAuthor("Test Author");
@@ -55,6 +60,11 @@ async function createTempPdfs(
   return { dir, paths };
 }
 
+/** Drop the 10-hex-char path hash from an instance name. */
+const stem = (name: string) => name.replace(/-[0-9a-f]{10}$/, "");
+const stems = (ws: Array<{ name: string }>) =>
+  ws.map((w) => stem(w.name)).sort();
+
 // ── extract: success ───────────────────────────────────────────────────────
 
 Deno.test("extract writes a document resource with markdown and metadata", async () => {
@@ -73,7 +83,8 @@ Deno.test("extract writes a document resource with markdown and metadata", async
     const written = getWrittenResources();
     assertEquals(written.length, 1);
     assertEquals(written[0].specName, "document");
-    assertEquals(written[0].name, "report");
+    assertEquals(written[0].name, await instanceName(paths[0]));
+    assertMatch(written[0].name, /^report-[0-9a-f]{10}$/);
 
     const data = written[0].data as Record<string, unknown>;
     assertEquals(data.fileName, "report.pdf");
@@ -137,8 +148,7 @@ Deno.test("extract_batch processes an explicit file list", async () => {
     assertEquals(result.dataHandles.length, 2);
     const written = getWrittenResources();
     assertEquals(written.length, 2);
-    const names = written.map((w) => w.name).sort();
-    assertEquals(names, ["a", "b"]);
+    assertEquals(stems(written), ["a", "b"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -165,8 +175,7 @@ Deno.test("extract_batch scans a directory for PDFs", async () => {
     assertEquals(result.dataHandles.length, 2);
     const written = getWrittenResources();
     assertEquals(written.length, 2);
-    const names = written.map((w) => w.name).sort();
-    assertEquals(names, ["first", "second"]);
+    assertEquals(stems(written), ["first", "second"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -192,9 +201,7 @@ Deno.test("extract_batch recurses into subdirectories when enabled", async () =>
     );
     assertEquals(result.dataHandles.length, 2);
 
-    const written = getWrittenResources();
-    const names = written.map((w) => w.name).sort();
-    assertEquals(names, ["nested", "top"]);
+    assertEquals(stems(getWrittenResources()), ["nested", "top"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -217,7 +224,7 @@ Deno.test("extract_batch without recursive skips subdirectories", async () => {
       context,
     );
     assertEquals(result.dataHandles.length, 1);
-    assertEquals(getWrittenResources()[0].name, "top");
+    assertEquals(stems(getWrittenResources()), ["top"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -240,8 +247,10 @@ Deno.test("extract_batch filters by pattern", async () => {
     );
 
     assertEquals(result.dataHandles.length, 2);
-    const names = getWrittenResources().map((w) => w.name).sort();
-    assertEquals(names, ["report-2026-01", "report-2026-02"]);
+    assertEquals(stems(getWrittenResources()), [
+      "report-2026-01",
+      "report-2026-02",
+    ]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -249,7 +258,7 @@ Deno.test("extract_batch filters by pattern", async () => {
 
 // ── extract_batch: duplicate filenames ─────────────────────────────────────
 
-Deno.test("extract_batch deduplicates instance names from duplicate filenames", async () => {
+Deno.test("extract_batch gives same-named files from different dirs distinct names", async () => {
   const { context, getWrittenResources } = ctx();
   const dir = await Deno.makeTempDir({ prefix: "swamp-pdf-test-" });
   const sub1 = `${dir}/a`;
@@ -269,8 +278,9 @@ Deno.test("extract_batch deduplicates instance names from duplicate filenames", 
     );
     assertEquals(result.dataHandles.length, 2);
 
-    const names = getWrittenResources().map((w) => w.name).sort();
-    assertEquals(names, ["doc", "doc-2"]);
+    const written = getWrittenResources();
+    assertEquals(new Set(written.map((w) => w.name)).size, 2);
+    assertEquals(stems(written), ["doc", "doc"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -375,7 +385,7 @@ Deno.test("extract_batch throws when pattern matches nothing", async () => {
   }
 });
 
-Deno.test("extract_batch throws when filePaths entry is not a file", async () => {
+Deno.test("extract_batch fails when every filePaths entry is unusable", async () => {
   const { context } = ctx();
   const dir = await Deno.makeTempDir({ prefix: "swamp-pdf-test-" });
 
@@ -387,11 +397,110 @@ Deno.test("extract_batch throws when filePaths entry is not a file", async () =>
           context,
         ),
       Error,
-      "Not a file",
+      "All 1 PDF(s) failed",
     );
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("extract_batch records missing filePaths entry and continues", async () => {
+  const { context, getWrittenResources } = ctx();
+  const { dir, paths } = await createTempPdfs([
+    { name: "ok.pdf", text: "OK" },
+  ]);
+
+  try {
+    const result = await model.methods.extract_batch.execute(
+      { filePaths: [`${dir}/missing.pdf`, paths[0]], recursive: false },
+      context,
+    );
+    assertEquals(result.dataHandles.length, 1);
+    assertEquals(stems(getWrittenResources()), ["ok"]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("extract_batch rejects invalid pattern with clear error", async () => {
+  const { context } = ctx();
+  await assertRejects(
+    () =>
+      model.methods.extract_batch.execute(
+        { dirPath: "/nonexistent", recursive: false, pattern: "([" },
+        context,
+      ),
+    Error,
+    "Invalid pattern /([/",
+  );
+});
+
+// ── argument schema ────────────────────────────────────────────────────────
+
+Deno.test("extract_batch schema rejects invalid regex pattern", () => {
+  const schema = model.methods.extract_batch.arguments;
+  assertEquals(
+    schema.safeParse({ dirPath: "/x", pattern: "([" }).success,
+    false,
+  );
+  assertEquals(
+    schema.safeParse({ dirPath: "/x", pattern: "^report-" }).success,
+    true,
+  );
+});
+
+Deno.test("extract schema rejects empty filePath", () => {
+  assertEquals(
+    model.methods.extract.arguments.safeParse({ filePath: "" }).success,
+    false,
+  );
+});
+
+// ── parsePdfDate ───────────────────────────────────────────────────────────
+
+Deno.test("parsePdfDate honors PDF timezone offsets", () => {
+  const cases: Array<[string, string]> = [
+    ["D:20260115100000Z", "2026-01-15T10:00:00.000Z"],
+    ["D:20260115100000+05'30'", "2026-01-15T04:30:00.000Z"],
+    ["D:20260115100000-08'00'", "2026-01-15T18:00:00.000Z"],
+    ["D:20260115100000+0530", "2026-01-15T04:30:00.000Z"],
+    ["D:20260115020000-05'00'", "2026-01-15T07:00:00.000Z"],
+    ["D:20260115230000-05'00'", "2026-01-16T04:00:00.000Z"],
+    ["D:20260115100000+09", "2026-01-15T01:00:00.000Z"],
+  ];
+  for (const [raw, iso] of cases) assertEquals(parsePdfDate(raw), iso, raw);
+});
+
+Deno.test("parsePdfDate assumes UTC when offset is absent", () => {
+  assertEquals(parsePdfDate("D:20260115100000"), "2026-01-15T10:00:00.000Z");
+  assertEquals(parsePdfDate("D:20260115"), "2026-01-15T00:00:00.000Z");
+});
+
+Deno.test("parsePdfDate passes through non-PDF input", () => {
+  assertEquals(parsePdfDate(""), "");
+  assertEquals(parsePdfDate(undefined), "");
+  assertEquals(parsePdfDate("2026-01-15"), "2026-01-15");
+  const d = new Date("2026-01-15T10:00:00Z");
+  assertEquals(parsePdfDate(d), d.toISOString());
+});
+
+// ── instanceName ───────────────────────────────────────────────────────────
+
+Deno.test("instanceName is deterministic and separates same-named files", async () => {
+  const a = await instanceName("/x/a/doc.pdf");
+  assertEquals(a, await instanceName("/x/a/doc.pdf"));
+  const b = await instanceName("/x/b/doc.pdf");
+  assertNotEquals(a, b);
+  assertEquals(stem(a), "doc");
+  assertEquals(stem(b), "doc");
+});
+
+Deno.test("instanceName uses stable fallback for non-ASCII names", async () => {
+  const a = await instanceName("/x/文档.pdf");
+  const b = await instanceName("/x/报告.pdf");
+  assertMatch(a, /^document-[0-9a-f]{10}$/);
+  assertMatch(b, /^document-[0-9a-f]{10}$/);
+  assertNotEquals(a, b);
 });
 
 // ── extract_batch: partial failure ──────────────────────────────────────────
@@ -411,7 +520,7 @@ Deno.test("extract_batch continues past corrupt files and reports successes", as
     );
     // bad.pdf fails but good.pdf still succeeds.
     assertEquals(result.dataHandles.length, 1);
-    assertEquals(getWrittenResources()[0].name, "good");
+    assertEquals(stems(getWrittenResources()), ["good"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

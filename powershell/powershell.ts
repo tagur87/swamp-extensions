@@ -20,6 +20,7 @@
 import { z } from "npm:zod@4.6.7";
 
 const EXTENSION_NAME = "@tagur/powershell";
+const CHECK_TIMEOUT_MS = 30_000;
 
 const GlobalArgsSchema = z.object({
   executable: z.string().min(1).default("pwsh").describe(
@@ -51,7 +52,7 @@ const GlobalArgsSchema = z.object({
   timeoutSeconds: z.number().int().min(1).max(3600).default(300).describe(
     "Kill the local PowerShell process after this many seconds",
   ),
-});
+}).strict();
 
 type GlobalArgs = z.infer<typeof GlobalArgsSchema>;
 
@@ -74,7 +75,7 @@ const InvokeArgsSchema = z.object({
     "Data instance name for the result. Defaults to a slug of " +
       "computerName and configurationName.",
   ),
-});
+}).strict();
 
 type InvokeArgs = z.infer<typeof InvokeArgsSchema>;
 
@@ -135,8 +136,7 @@ export function renderScript(
 
 /** Slug a string into a valid data instance name. */
 export function instanceName(computerName: string, config?: string): string {
-  const host = computerName.split(".")[0];
-  const slug = [host, config ?? "default"].join("-").toLowerCase()
+  const slug = [computerName, config ?? "default"].join("-").toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
   return (slug || "invoke").slice(0, 63).replace(/-$/, "");
 }
@@ -220,7 +220,7 @@ interface WrapperResponse {
 }
 
 /** Decode the last base64 token on stdout; PowerShell may print other noise. */
-function parseResponse(stdout: string): WrapperResponse | null {
+export function parseResponse(stdout: string): WrapperResponse | null {
   const token = stdout.trim().split(/\s+/).pop();
   if (!token) return null;
   try {
@@ -238,8 +238,7 @@ export const model = {
   upgrades: [
     {
       toVersion: "2026.09.29.1",
-      description:
-        "Default executable is now pwsh; globalArguments unchanged otherwise",
+      description: "No attribute changes",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -249,6 +248,49 @@ export const model = {
       schema: ResultSchema,
       lifetime: "infinite" as const,
       garbageCollection: 50,
+    },
+  },
+  checks: {
+    "executable-ready": {
+      description:
+        "Verify the PowerShell executable runs and username/password are paired",
+      labels: ["live"],
+      execute: async (context: {
+        globalArgs: GlobalArgs;
+      }): Promise<{ pass: boolean; errors?: string[] }> => {
+        const g = context.globalArgs;
+        const errors: string[] = [];
+        if (Boolean(g.username) !== Boolean(g.password)) {
+          errors.push("Set both username and password, or neither");
+        }
+        try {
+          // swamp-quality-ignore deno-command
+          const out = await new Deno.Command(g.executable, {
+            args: [
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              "$PSVersionTable.PSVersion.ToString()",
+            ],
+            stdin: "null",
+            stdout: "piped",
+            stderr: "piped",
+            signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+          }).output();
+          if (!out.success) {
+            errors.push(
+              `${g.executable} exited ${out.code}: ${
+                new TextDecoder().decode(out.stderr).trim().slice(0, 500)
+              }`,
+            );
+          }
+        } catch (err) {
+          errors.push(
+            `Could not run ${g.executable}: ${(err as Error).message}`,
+          );
+        }
+        return errors.length ? { pass: false, errors } : { pass: true };
+      },
     },
   },
   methods: {
@@ -295,10 +337,16 @@ export const model = {
           config: args.configurationName ?? "default endpoint",
         });
 
-        const timeoutMs = (g.timeoutSeconds ?? 300) * 1000;
-        const signals = [AbortSignal.timeout(timeoutMs)];
+        const timeoutSeconds = g.timeoutSeconds ?? 300;
+        const signals = [AbortSignal.timeout(timeoutSeconds * 1000)];
         if (context.signal) signals.push(context.signal);
         const signal = AbortSignal.any(signals);
+        const abortError = () =>
+          new Error(
+            context.signal?.aborted
+              ? "Invoke-Command cancelled"
+              : `Invoke-Command timed out after ${timeoutSeconds}s`,
+          );
 
         const executable = g.executable ?? "pwsh";
         const startedAt = new Date();
@@ -338,20 +386,22 @@ export const model = {
           // reported through the missing response below
         }
 
-        const out = await child.output();
+        // Deno rejects output() when the signal kills the child; a killed child
+        // may also resolve with no stdout, so both paths check the signal.
+        let out: Deno.CommandOutput;
+        try {
+          out = await child.output();
+        } catch (err) {
+          if (signal.aborted) throw abortError();
+          throw err;
+        }
         const durationMs = Date.now() - startedAt.getTime();
         const stdout = new TextDecoder().decode(out.stdout);
         const stderr = new TextDecoder().decode(out.stderr).trim();
 
-        if (signal.aborted) {
-          throw new Error(
-            context.signal?.aborted
-              ? "Invoke-Command cancelled"
-              : `Invoke-Command timed out after ${g.timeoutSeconds ?? 300}s`,
-          );
-        }
         const response = parseResponse(stdout);
         if (!response) {
+          if (signal.aborted) throw abortError();
           throw new Error(
             `${executable} exited ${out.code} without a response` +
               (stderr ? `: ${stderr.slice(0, 2000)}` : ""),

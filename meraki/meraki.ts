@@ -8,7 +8,7 @@
  *
  * A single model instance can cover many Meraki organizations: `profiles` maps
  * a friendly name to an organization ID plus its own API key, and every method
- * fans out over all profiles in one run (or a single profile via `--arg
+ * fans out over all profiles in one run (or a single profile via `--input
  * profile=<name>`). Fanning out inside one method acquires the per-model lock
  * once instead of contending across N separate runs.
  *
@@ -27,6 +27,9 @@ const DEFAULT_BASE_URL = "https://api.meraki.com/api/v1";
 /** Maximum `timespan` the clients endpoint accepts, in seconds (31 days). */
 const MAX_CLIENT_TIMESPAN = 2678400;
 
+/** Per-request ceiling covering headers and body; stops a hung connection from stalling the run. */
+const REQUEST_TIMEOUT_MS = 30_000;
+
 const ProfileSchema = z.object({
   apiKey: z.string().min(1).meta({ sensitive: true }).describe(
     "Meraki Dashboard API key for this organization — supply via a vault expression",
@@ -37,7 +40,7 @@ const ProfileSchema = z.object({
   baseUrl: z.string().url().optional().describe(
     "Override the API base URL for this profile (e.g. a regional dashboard such as https://api.meraki.cn/api/v1)",
   ),
-});
+}).strict();
 
 type Profile = z.infer<typeof ProfileSchema>;
 
@@ -117,7 +120,7 @@ const LicenseSchema = z.object({
   ...originFields,
   id: z.string(),
   licenseType: z.string().optional(),
-  licenseKey: z.string().optional(),
+  licenseKey: z.string().optional().meta({ sensitive: true }),
   state: z.string().optional(),
   deviceSerial: z.string().nullable().optional(),
   networkId: z.string().nullable().optional(),
@@ -298,7 +301,10 @@ async function apiGet(
         Accept: "application/json",
         "User-Agent": "swamp-meraki-model",
       },
-      signal,
+      signal: AbortSignal.any([
+        ...(signal ? [signal] : []),
+        AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      ]),
     });
 
     if (resp.ok) {
@@ -573,11 +579,13 @@ async function syncOrgEndpoint(
       run.requests += resolved.requests;
       run.organizationIds = orgIds;
     } catch (err) {
+      ctx.signal?.throwIfAborted();
       run.errors.push(`organization discovery failed: ${message(err)}`);
       continue;
     }
 
     for (const organizationId of orgIds) {
+      ctx.signal?.throwIfAborted();
       try {
         const page = await fetchAllPages(
           baseUrlFor(ctx.globalArgs, profile),
@@ -607,8 +615,21 @@ async function syncOrgEndpoint(
           run.count++;
         }
       } catch (err) {
+        ctx.signal?.throwIfAborted();
         const recovered = opts.fallback
           ? await opts.fallback(err, { profileName, profile, organizationId })
+            .catch((fallbackErr) => {
+              ctx.signal?.throwIfAborted();
+              ctx.logger.warning(
+                "{method} fallback failed for org {organizationId}: {error}",
+                {
+                  method: opts.method,
+                  organizationId,
+                  error: message(fallbackErr),
+                },
+              );
+              return null;
+            })
           : null;
 
         if (recovered) {
@@ -665,6 +686,7 @@ async function finishRun(
   seen: Set<string>,
   handles: { name: string }[],
 ): Promise<{ dataHandles: { name: string }[] }> {
+  ctx.signal?.throwIfAborted();
   const total = [...runs.values()].reduce((sum, run) => sum + run.count, 0);
   const errors = [...runs.values()].flatMap((run) => run.errors);
 
@@ -1226,6 +1248,13 @@ export const model = {
           };
           runs.set(profileName, run);
 
+          if (!profile.organizationId) {
+            run.errors.push(
+              `profile ${profileName}: organizationId is required to tag clients`,
+            );
+            continue;
+          }
+
           for (const networkId of args.networkIds) {
             try {
               const page = await fetchAllPages(
@@ -1253,7 +1282,7 @@ export const model = {
                     ...record,
                     networkId,
                     profile: profileName,
-                    organizationId: profile.organizationId ?? "",
+                    organizationId: profile.organizationId,
                   }),
                 );
                 run.count++;
