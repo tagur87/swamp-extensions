@@ -1,0 +1,62 @@
+manifestVersion: 1
+name: "@tagur/aws-sso"
+version: 2026.12.07.1
+license: MIT
+paths:
+  base: manifest
+description: |
+  AWS IAM Identity Center (SSO) setup, login and profile generation for swamp,
+  with a different browser profile per SSO session.
+
+  Each session logs in through the browser profile you choose for it, so two
+  identities that share one start URL never mix cookies. Sessions that need a
+  login open their browsers at the same time. `sync` turns the accounts and
+  roles a session can reach into AWS CLI profiles.
+
+  The extension only edits the lines between `# BEGIN @tagur/aws-sso` and
+  `# END @tagur/aws-sso` in your AWS config. Everything else in the file is left
+  alone, and a backup is taken before every write. It also edits a shell rc
+  file, but only when `setup` is run with `shell=true`.
+
+  Methods: doctor, browserProfiles, setup, status, login, sync. Workflows:
+  @tagur/aws-sso-onboard, @tagur/aws-sso-login, @tagur/aws-sso-sync. macOS and Linux only.
+
+  ## Quick Start
+
+  ```bash
+  swamp extension pull @tagur/aws-sso
+  swamp behavior create @tagur/aws-sso aws-sso \
+    --global-arg startUrl=https://YOUR-ORG.awsapps.com/start \
+    --global-arg region=us-east-1 \
+    --global-arg 'sessions=[{"name":"WORK","browser":"chrome:Default"}]'
+  swamp workflow run @tagur/aws-sso-onboard
+  ```
+
+  See the README for every file it reads and writes.
+repository: "https://github.com/tagur87/swamp-extensions"
+models:
+  - aws-sso.ts
+workflows:
+  - workflow-aws-sso-onboard.yaml
+  - workflow-aws-sso-login.yaml
+  - workflow-aws-sso-sync.yaml
+vaults: []
+drivers: []
+datastores: []
+reports: []
+additionalFiles:
+  - README.md
+  - LICENSE.md
+platforms:
+  - linux-x86_64
+  - linux-aarch64
+  - darwin-x86_64
+  - darwin-aarch64
+labels:
+  - aws
+  - sso
+  - identity-center
+  - login
+  - profiles
+  - browser
+dependencies: []

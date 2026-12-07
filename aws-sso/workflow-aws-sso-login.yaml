@@ -1,0 +1,21 @@
+id: ac558671-0195-49de-abef-6ffddab2838b
+name: "@tagur/aws-sso-login"
+description: Log in every AWS SSO session that needs it. Opens no browser when all tokens are usable. Never writes the AWS config. Needs a behavior named aws-sso.
+tags: {}
+jobs:
+  - name: main
+    description: Keep, refresh, or log in each session
+    steps:
+      - name: login
+        description: Keep, refresh, or log in each session
+        task:
+          type: model_method
+          modelIdOrName: aws-sso
+          methodName: login
+          inputs: {}
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+    dependsOn: []
+    weight: 0
+version: 1

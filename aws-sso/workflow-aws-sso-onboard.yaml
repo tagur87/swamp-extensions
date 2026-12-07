@@ -1,0 +1,105 @@
+id: a7eed7b3-d1d1-4e5e-886c-814e9c8d4ec8
+name: "@tagur/aws-sso-onboard"
+description: Set up AWS SSO on this machine and log in. Run attended, because login opens a browser for each session that needs one. Safe to run again. Needs a behavior named aws-sso of type @tagur/aws-sso with startUrl, region and sessions (name and browser) set.
+tags: {}
+inputs:
+  properties:
+    shell:
+      type: boolean
+      default: false
+      description: Also write ~/.aws/awsenv.sh and add its line to the shell rc file
+    rcFile:
+      type: string
+      default: ""
+      description: Shell rc file to edit when shell is true. Empty means choose from $SHELL.
+    listBrowser:
+      type: string
+      default: chrome
+      description: Browser whose profiles to list for reference (chrome, chromium, edge, brave, firefox)
+jobs:
+  - name: main
+    description: List profiles, write session entries, check, log in, sync, report
+    steps:
+      - name: profiles
+        description: List browser profiles for reference. A failure here does not stop the run.
+        task:
+          type: model_method
+          modelIdOrName: aws-sso
+          methodName: browserProfiles
+          inputs:
+            browser: ${{ inputs.listBrowser }}
+        dependsOn: []
+        weight: 0
+        allowFailure: true
+      - name: setup
+        description: Write the session entries into the managed block of the AWS config, and the shell file if asked
+        task:
+          type: model_method
+          modelIdOrName: aws-sso
+          methodName: setup
+          inputs:
+            shell: ${{ inputs.shell }}
+            rcFile: ${{ inputs.rcFile }}
+        dependsOn:
+          - step: profiles
+            condition:
+              type: completed
+        weight: 0
+        allowFailure: false
+      - name: doctor
+        description: Stop here if any check fails
+        task:
+          type: model_method
+          modelIdOrName: aws-sso
+          methodName: doctor
+          inputs:
+            strict: true
+        dependsOn:
+          - step: setup
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: login
+        description: Log in every session that needs it, all at once
+        task:
+          type: model_method
+          modelIdOrName: aws-sso
+          methodName: login
+          inputs: {}
+        dependsOn:
+          - step: doctor
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: sync
+        description: Write one profile per account and role into the managed block. Login never does this, so this is the first sync.
+        task:
+          type: model_method
+          modelIdOrName: aws-sso
+          methodName: sync
+          inputs:
+            dryRun: false
+        dependsOn:
+          - step: login
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+      - name: status
+        description: Final check, every session should be valid
+        task:
+          type: model_method
+          modelIdOrName: aws-sso
+          methodName: status
+          inputs: {}
+        dependsOn:
+          - step: sync
+            condition:
+              type: succeeded
+        weight: 0
+        allowFailure: false
+    dependsOn: []
+    weight: 0
+version: 1

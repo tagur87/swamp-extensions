@@ -1,0 +1,28 @@
+id: 532007ac-eac5-4fdf-bb36-43bc6cba667f
+name: "@tagur/aws-sso-sync"
+description: Rewrite the managed block of the AWS config with one profile per account and role each session can reach. Text outside the block is kept. Run it when accounts or roles change. Needs a behavior named aws-sso.
+tags: {}
+inputs:
+  properties:
+    dryRun:
+      type: boolean
+      default: false
+      description: Show the profile diff and write nothing
+jobs:
+  - name: main
+    description: Sync profiles
+    steps:
+      - name: sync
+        description: Rewrite the managed block of the AWS config
+        task:
+          type: model_method
+          modelIdOrName: aws-sso
+          methodName: sync
+          inputs:
+            dryRun: ${{ inputs.dryRun }}
+        dependsOn: []
+        weight: 0
+        allowFailure: false
+    dependsOn: []
+    weight: 0
+version: 1
