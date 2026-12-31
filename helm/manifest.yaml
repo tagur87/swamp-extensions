@@ -1,0 +1,44 @@
+manifestVersion: 1
+name: "@tagur/helm"
+version: "2026.12.30.1"
+description: |
+  Helm release management for swamp: install, uninstall, status and template.
+  Replaces the community `@rjeschmi/helm-chart`.
+
+  - `install` runs `helm upgrade --install` from a chart repository (`repoUrl`)
+    or an OCI reference, then stores the release.
+  - `uninstall` removes a release. A missing release counts as done; other
+    failures fail.
+  - `status` reads a release and stores it.
+  - `template` renders a chart to a manifest file. It contacts no cluster.
+
+  Each helm call runs with a cleared environment and a private 0700 temp dir
+  for HOME and the HELM_*_HOME paths. The kubeconfig and values are written
+  there with mode 0600 and removed when the call ends. No `helm repo add` runs.
+
+  ## Quick Start
+
+  ```bash
+  swamp extension pull @tagur/helm
+  swamp behavior create @tagur/helm cilium \
+    --global-arg 'kubeconfig=${{ vault.get(cluster, kubeconfig) }}'
+  swamp behavior run cilium install \
+    --input releaseName=cilium --input chart=cilium \
+    --input repoUrl=https://helm.cilium.io/ --input version=1.20.6 \
+    --input namespace=kube-system
+  ```
+repository: "https://github.com/tagur87/swamp-extensions"
+license: "MIT"
+labels:
+  - helm
+  - kubernetes
+  - chart
+  - deployment
+paths:
+  base: manifest
+models:
+  - helm.ts
+additionalFiles:
+  - README.md
+  - LICENSE.md
+platforms: []
